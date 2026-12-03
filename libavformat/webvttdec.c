@@ -41,11 +41,12 @@ typedef struct {
 static int webvtt_probe(const AVProbeData *p)
 {
     const uint8_t *ptr = p->buf;
+    const uint8_t *end = p->buf + p->buf_size;
 
-    if (AV_RB24(ptr) == 0xEFBBBF)
+    while (end - ptr >= 3 && AV_RB24(ptr) == 0xEFBBBF)
         ptr += 3;  /* skip UTF-8 BOM */
-    if (!strncmp(ptr, "WEBVTT", 6) &&
-        (!ptr[6] || strchr("\n\r\t ", ptr[6])))
+    if (end - ptr >= 6 && !strncmp(ptr, "WEBVTT", 6) &&
+        (end - ptr == 6 || !ptr[6] || strchr("\n\r\t ", ptr[6])))
         return AVPROBE_SCORE_MAX;
     return 0;
 }
@@ -89,12 +90,14 @@ static int webvtt_read_header(AVFormatContext *s)
         if (!cue.len)
             break;
 
-        p = identifier = cue.str;
+        p = cue.str;
+        while (!strncmp(p, "\xEF\xBB\xBF", 3))
+            p += 3;
+        identifier = p;
         pos = avio_tell(s->pb);
 
         /* ignore header chunk */
-        if (!strncmp(p, "\xEF\xBB\xBFWEBVTT", 9) ||
-            !strncmp(p, "WEBVTT", 6) ||
+        if (!strncmp(p, "WEBVTT", 6) ||
             !strncmp(p, "STYLE", 5) ||
             !strncmp(p, "REGION", 6) ||
             !strncmp(p, "NOTE", 4))

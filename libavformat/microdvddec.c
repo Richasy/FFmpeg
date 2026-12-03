@@ -41,9 +41,10 @@ static int microdvd_probe(const AVProbeData *p)
 {
     unsigned char c;
     const uint8_t *ptr = p->buf;
+    const uint8_t *end = p->buf + p->buf_size;
     int i;
 
-    if (AV_RB24(ptr) == 0xEFBBBF)
+    while (end - ptr >= 3 && AV_RB24(ptr) == 0xEFBBBF)
         ptr += 3;  /* skip UTF-8 BOM */
 
     for (i=0; i<3; i++) {
@@ -97,7 +98,7 @@ static int microdvd_read_header(AVFormatContext *s)
         char *line = line_buf;
         int64_t pts;
 
-        if (!strncmp(line, bom, 3))
+        while (!strncmp(line, bom, 3))
             line += 3;
         p = line;
 

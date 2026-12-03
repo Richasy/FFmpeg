@@ -41,8 +41,9 @@ static int subviewer_probe(const AVProbeData *p)
 {
     char c;
     const unsigned char *ptr = p->buf;
+    const unsigned char *end = p->buf + p->buf_size;
 
-    if (AV_RB24(ptr) == 0xEFBBBF)
+    while (end - ptr >= 3 && AV_RB24(ptr) == 0xEFBBBF)
         ptr += 3;  /* skip UTF-8 BOM */
     if (sscanf(ptr, "%*u:%*u:%*u.%*u,%*u:%*u:%*u.%*u%c", &c) == 1)
         return AVPROBE_SCORE_EXTENSION;
@@ -95,11 +96,16 @@ static int subviewer_read_header(AVFormatContext *s)
 
     if (!st)
         return AVERROR(ENOMEM);
-    res = ffio_ensure_seekback(s->pb, 3);
-    if (res < 0)
-        return res;
-    if (avio_rb24(s->pb) != 0xefbbbf)
-        avio_seek(s->pb, -3, SEEK_CUR);
+    for (;;) {
+        int64_t pos = avio_tell(s->pb);
+        res = ffio_ensure_seekback(s->pb, 3);
+        if (res < 0)
+            return res;
+        if (avio_rb24(s->pb) != 0xefbbbf) {
+            avio_seek(s->pb, pos, SEEK_SET);
+            break;
+        }
+    }
     avpriv_set_pts_info(st, 64, 1, 1000);
     st->codecpar->codec_type = AVMEDIA_TYPE_SUBTITLE;
     st->codecpar->codec_id   = AV_CODEC_ID_SUBVIEWER;

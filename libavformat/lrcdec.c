@@ -126,7 +126,7 @@ static int lrc_probe(const AVProbeData *p)
     uint64_t ss, cs;
     const AVMetadataConv *metadata_item;
 
-    if(!memcmp(p->buf, "\xef\xbb\xbf", 3)) { // Skip UTF-8 BOM header
+    while (offset + 3 <= p->buf_size && !memcmp(p->buf + offset, "\xef\xbb\xbf", 3)) { // Skip UTF-8 BOM header
         offset += 3;
     }
     while(p->buf[offset] == '\n' || p->buf[offset] == '\r') {
@@ -172,24 +172,36 @@ static int lrc_read_header(AVFormatContext *s)
     st->codecpar->codec_id   = AV_CODEC_ID_TEXT;
     av_bprint_init(&line, 0, AV_BPRINT_SIZE_UNLIMITED);
 
+    int first_line = 1;
     while(!avio_feof(s->pb)) {
         int64_t header_offset, pos = read_line(&line, s->pb);
+        char *line_str;
+        size_t line_len;
 
         if (!av_bprint_is_complete(&line))
             goto err_nomem_out;
-        header_offset = find_header(line.str);
+        line_str = line.str;
+        line_len = line.len;
+        if (first_line) {
+            first_line = 0;
+            while (line_len >= 3 && !memcmp(line_str, "\xef\xbb\xbf", 3)) {
+                line_str += 3;
+                line_len -= 3;
+            }
+        }
+        header_offset = find_header(line_str);
         if(header_offset >= 0) {
-            char *comma_offset = strchr(line.str, ':');
+            char *comma_offset = strchr(line_str, ':');
             if(comma_offset) {
-                char *right_bracket_offset = strchr(line.str, ']');
+                char *right_bracket_offset = strchr(line_str, ']');
                 if(!right_bracket_offset) {
                     continue;
                 }
 
                 *right_bracket_offset = *comma_offset = '\0';
-                if(strcmp(line.str + 1, "offset") ||
+                if(strcmp(line_str + 1, "offset") ||
                    sscanf(comma_offset + 1, "%"SCNd64, &lrc->ts_offset) != 1) {
-                    av_dict_set(&s->metadata, line.str + 1, comma_offset + 1, 0);
+                    av_dict_set(&s->metadata, line_str + 1, comma_offset + 1, 0);
                 }
                 lrc->ts_offset = av_clip64(lrc->ts_offset, INT64_MIN/4, INT64_MAX/4);
 
@@ -202,14 +214,14 @@ static int lrc_read_header(AVFormatContext *s)
             int64_t ts_start = AV_NOPTS_VALUE;
             int64_t ts_stroffset = 0;
             int64_t ts_stroffset_incr = 0;
-            int64_t ts_strlength = count_ts(line.str);
+            int64_t ts_strlength = count_ts(line_str);
 
-            while((ts_stroffset_incr = read_ts(line.str + ts_stroffset,
+            while((ts_stroffset_incr = read_ts(line_str + ts_stroffset,
                                                &ts_start)) != 0) {
                 ts_start = av_clip64(ts_start, INT64_MIN/4, INT64_MAX/4);
                 ts_stroffset += ts_stroffset_incr;
-                sub = ff_subtitles_queue_insert(&lrc->q, line.str + ts_strlength,
-                                                line.len - ts_strlength, 0);
+                sub = ff_subtitles_queue_insert(&lrc->q, line_str + ts_strlength,
+                                                line_len - ts_strlength, 0);
                 if (!sub)
                     goto err_nomem_out;
                 sub->pos = pos;

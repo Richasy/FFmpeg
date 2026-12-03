@@ -25,25 +25,70 @@
 #include "libavutil/avstring.h"
 #include "libavutil/mem.h"
 
+static void text_read_upto(FFTextReader *r, int target_len)
+{
+    while (r->buf_len < target_len) {
+        int c = avio_r8(r->pb);
+        if (avio_feof(r->pb))
+            break;
+        r->buf[r->buf_len++] = c;
+    }
+}
+
+static int text_read_utf16_char(FFTextReader *r, uint32_t *out)
+{
+    uint32_t val;
+    if (r->type == FF_UTF16LE) {
+        GET_UTF16(val, avio_rl16(r->pb), return 0;)
+    } else {
+        GET_UTF16(val, avio_rb16(r->pb), return 0;)
+    }
+    if (!val)
+        return 0;
+    *out = val;
+    return 1;
+}
+
 void ff_text_init_avio(void *s, FFTextReader *r, AVIOContext *pb)
 {
-    int i;
     r->pb = pb;
     r->buf_pos = r->buf_len = 0;
     r->type = FF_UTF_8;
-    for (i = 0; i < 2; i++)
-        r->buf[r->buf_len++] = avio_r8(r->pb);
-    if (strncmp("\xFF\xFE", r->buf, 2) == 0) {
-        r->type = FF_UTF16LE;
-        r->buf_pos += 2;
-    } else if (strncmp("\xFE\xFF", r->buf, 2) == 0) {
-        r->type = FF_UTF16BE;
-        r->buf_pos += 2;
-    } else {
-        r->buf[r->buf_len++] = avio_r8(r->pb);
-        if (strncmp("\xEF\xBB\xBF", r->buf, 3) == 0) {
-            // UTF8
-            r->buf_pos += 3;
+    for (;;) {
+        text_read_upto(r, 2);
+        if (r->buf_len == 2 && memcmp("\xFF\xFE", r->buf, 2) == 0) {
+            r->type = FF_UTF16LE;
+            r->buf_pos = r->buf_len = 0;
+            break;
+        }
+        if (r->buf_len == 2 && memcmp("\xFE\xFF", r->buf, 2) == 0) {
+            r->type = FF_UTF16BE;
+            r->buf_pos = r->buf_len = 0;
+            break;
+        }
+        if (r->buf_len == 2 && r->buf[0] == 0xEF && r->buf[1] == 0xBB) {
+            text_read_upto(r, 3);
+            if (r->buf_len == 3 && r->buf[2] == 0xBF) {
+                // UTF8: consume repeated leading BOMs so probes see the format header
+                r->buf_len = 0;
+                continue;
+            }
+        }
+        break;
+    }
+    if (r->type == FF_UTF16LE || r->type == FF_UTF16BE) {
+        uint32_t val;
+        uint8_t tmp;
+        for (;;) {
+            if (!text_read_utf16_char(r, &val)) {
+                if (!avio_feof(r->pb))
+                    r->buf[r->buf_len++] = 0;
+                break;
+            }
+            if (val == 0xFEFF)
+                continue;
+            PUT_UTF8(val, tmp, r->buf[r->buf_len++] = tmp;)
+            break;
         }
     }
     if (s && (r->type == FF_UTF16LE || r->type == FF_UTF16BE))

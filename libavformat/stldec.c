@@ -39,8 +39,9 @@ static int stl_probe(const AVProbeData *p)
 {
     char c;
     const unsigned char *ptr = p->buf;
+    const unsigned char *end = p->buf + p->buf_size;
 
-    if (AV_RB24(ptr) == 0xEFBBBF)
+    while (end - ptr >= 3 && AV_RB24(ptr) == 0xEFBBBF)
         ptr += 3;  /* skip UTF-8 BOM */
 
     while (*ptr == '\r' || *ptr == '\n' || *ptr == '$' || !strncmp(ptr, "//" , 2))
@@ -81,6 +82,7 @@ static int stl_read_header(AVFormatContext *s)
     st->codecpar->codec_type = AVMEDIA_TYPE_SUBTITLE;
     st->codecpar->codec_id   = AV_CODEC_ID_STL;
 
+    int first_line = 1;
     while (!avio_feof(s->pb)) {
         char line[4096];
         char *p = line;
@@ -92,6 +94,11 @@ static int stl_read_header(AVFormatContext *s)
         if (!len)
             break;
 
+        if (first_line) {
+            first_line = 0;
+            while (!strncmp(p, "\xEF\xBB\xBF", 3))
+                p += 3;
+        }
         line[strcspn(line, "\r\n")] = 0;
         pts_start = get_pts(&p , &duration);
 

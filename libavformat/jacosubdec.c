@@ -54,7 +54,7 @@ static int jacosub_probe(const AVProbeData *p)
     const char *ptr     = p->buf;
     const char *ptr_end = p->buf + p->buf_size;
 
-    if (AV_RB24(ptr) == 0xEFBBBF)
+    while (ptr_end - ptr >= 3 && AV_RB24(ptr) == 0xEFBBBF)
         ptr += 3; /* skip UTF-8 BOM */
 
     while (ptr < ptr_end) {
@@ -182,19 +182,27 @@ static int jacosub_read_header(AVFormatContext *s)
 
     av_bprint_init(&header, 1024+AV_INPUT_BUFFER_PADDING_SIZE, 4096);
 
+    int first_line = 1;
     while (!avio_feof(pb)) {
         int cmd_len;
         const char *p = line;
         int64_t pos = avio_tell(pb);
         int len = ff_get_line(pb, line, sizeof(line));
 
+        const char *line_start;
+        if (first_line) {
+            first_line = 0;
+            while (!strncmp(p, "\xEF\xBB\xBF", 3))
+                p += 3;
+        }
+        line_start = p;
         p = jss_skip_whitespace(p);
 
         /* queue timed line */
         if (merge_line || timed_line(p)) {
             AVPacket *sub;
 
-            sub = ff_subtitles_queue_insert(&jacosub->q, line, len, merge_line);
+            sub = ff_subtitles_queue_insert(&jacosub->q, line_start, len - (line_start - line), merge_line);
             if (!sub) {
                 av_bprint_finalize(&header, NULL);
                 return AVERROR(ENOMEM);

@@ -26,6 +26,7 @@
 #include "libavutil/intreadwrite.h"
 
 #include "avformat.h"
+#include "avio_internal.h"
 #include "demux.h"
 #include "internal.h"
 #include "subtitles.h"
@@ -42,7 +43,7 @@ static int mpl2_probe(const AVProbeData *p)
     const unsigned char *ptr = p->buf;
     const unsigned char *ptr_end = ptr + p->buf_size;
 
-    if (AV_RB24(ptr) == 0xefbbbf)
+    while (ptr_end - ptr >= 3 && AV_RB24(ptr) == 0xefbbbf)
         ptr += 3;
 
     for (i = 0; i < 2; i++) {
@@ -91,8 +92,16 @@ static int mpl2_read_header(AVFormatContext *s)
     st->codecpar->codec_type = AVMEDIA_TYPE_SUBTITLE;
     st->codecpar->codec_id   = AV_CODEC_ID_MPL2;
 
-    if (avio_rb24(s->pb) != 0xefbbbf)
-        avio_seek(s->pb, -3, SEEK_CUR);
+    for (;;) {
+        int64_t pos = avio_tell(s->pb);
+        int res = ffio_ensure_seekback(s->pb, 3);
+        if (res < 0)
+            return res;
+        if (avio_rb24(s->pb) != 0xefbbbf) {
+            avio_seek(s->pb, pos, SEEK_SET);
+            break;
+        }
+    }
 
     while (!avio_feof(s->pb)) {
         char line[4096];
