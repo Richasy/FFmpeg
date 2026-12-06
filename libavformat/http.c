@@ -225,6 +225,7 @@ static const AVOption http_options[] = {
     { "post_data", "set custom HTTP post data", OFFSET(post_data), AV_OPT_TYPE_BINARY, .flags = D | E },
     { "mime_type", "export the MIME type", OFFSET(mime_type), AV_OPT_TYPE_STRING, { .str = NULL }, 0, 0, AV_OPT_FLAG_EXPORT | AV_OPT_FLAG_READONLY },
     { "http_version", "export the http response version", OFFSET(http_version), AV_OPT_TYPE_STRING, { .str = NULL }, 0, 0, AV_OPT_FLAG_EXPORT | AV_OPT_FLAG_READONLY },
+    { "http_code", "export the last HTTP response status code", OFFSET(http_code), AV_OPT_TYPE_INT, { .i64 = 0 }, 0, 999, AV_OPT_FLAG_EXPORT | AV_OPT_FLAG_READONLY },
     { "cookies", "set cookies to be sent in applicable future requests, use newline delimited Set-Cookie HTTP field value syntax", OFFSET(cookies), AV_OPT_TYPE_STRING, { .str = NULL }, 0, 0, D },
     { "icy", "request ICY metadata", OFFSET(icy), AV_OPT_TYPE_BOOL, { .i64 = 1 }, 0, 1, D },
     { "icy_metadata_headers", "return ICY metadata headers", OFFSET(icy_metadata_headers), AV_OPT_TYPE_STRING, { .str = NULL }, 0, 0, AV_OPT_FLAG_EXPORT },
@@ -260,6 +261,34 @@ static int http_connect(URLContext *h, const char *path, const char *local_path,
                         const char *proxyauth);
 static int http_read_header(URLContext *h);
 static int http_shutdown(URLContext *h, int flags);
+
+static int http_default_port(const char *proto)
+{
+    return !av_strcasecmp(proto, "https") ? 443 : 80;
+}
+
+static int http_same_origin(const char *a, const char *b)
+{
+    char proto_a[16], host_a[1024];
+    char proto_b[16], host_b[1024];
+    int port_a, port_b;
+
+    if (!a || !b)
+        return 0;
+
+    av_url_split(proto_a, sizeof(proto_a), NULL, 0,
+                 host_a, sizeof(host_a), &port_a, NULL, 0, a);
+    av_url_split(proto_b, sizeof(proto_b), NULL, 0,
+                 host_b, sizeof(host_b), &port_b, NULL, 0, b);
+    if (port_a < 0)
+        port_a = http_default_port(proto_a);
+    if (port_b < 0)
+        port_b = http_default_port(proto_b);
+
+    return !av_strcasecmp(proto_a, proto_b) &&
+           !av_strcasecmp(host_a, host_b) &&
+           port_a == port_b;
+}
 
 void ff_http_init_auth_state(URLContext *dest, const URLContext *src)
 {
@@ -404,6 +433,13 @@ static int http_should_reconnect(HTTPContext *s, int err)
     case AVERROR_HTTP_SERVER_ERROR:
         status_group = "5xx";
         break;
+
+    case AVERROR_EXIT:
+    case AVERROR(EINVAL):
+    case AVERROR(ENOMEM):
+    case AVERROR(ENOSYS):
+    case AVERROR_PROTOCOL_NOT_FOUND:
+        return 0;
 
     default:
         return s->reconnect_on_network_error;
@@ -578,18 +614,21 @@ redo:
         if (!http_should_reconnect(s, ret) ||
             (end_is_eof && is_end_of_resource(s, ret, off) &&
              !av_match_list("416", s->reconnect_on_http_error, ',')) ||
-            reconnect_delay > s->reconnect_delay_max ||
             (s->reconnect_max_retries >= 0 && conn_attempts > s->reconnect_max_retries) ||
             reconnect_delay_total > s->reconnect_delay_total_max)
             goto fail;
 
         /* Both fields here are in seconds. */
         if (s->respect_retry_after && s->retry_after > 0) {
-            reconnect_delay = s->retry_after;
-            if (reconnect_delay > s->reconnect_delay_max)
+            if (s->retry_after > (unsigned int)s->reconnect_delay_max ||
+                s->retry_after > (unsigned int)(s->reconnect_delay_total_max - reconnect_delay_total))
                 goto fail;
+            reconnect_delay = s->retry_after;
             s->retry_after = 0;
             s->nb_retries++;
+        } else if (reconnect_delay > s->reconnect_delay_max ||
+                   reconnect_delay > s->reconnect_delay_total_max - reconnect_delay_total) {
+            goto fail;
         }
 
         av_log(h, AV_LOG_WARNING, "Will %s at %"PRIu64" in %d second(s).\n",
@@ -2299,6 +2338,8 @@ retry:
                 read_ret = AVERROR_EOF;
                 break;
             }
+            if (read_ret == AVERROR_EXIT)
+                break;
         }
 
         if (h->is_streamed && !s->reconnect_streamed)
@@ -2313,7 +2354,8 @@ retry:
         }
 
         if (reconnect_delay > s->reconnect_delay_max || (s->reconnect_max_retries >= 0 && conn_attempts > s->reconnect_max_retries) ||
-            reconnect_delay_total > s->reconnect_delay_total_max)
+            reconnect_delay_total > s->reconnect_delay_total_max ||
+            reconnect_delay > s->reconnect_delay_total_max - reconnect_delay_total)
             return AVERROR(EIO);
 
         av_log(h, AV_LOG_WARNING, "Will %s at %"PRIu64" in %d second(s), error=%s.\n", s->willclose ? "reconnect" : "retry",
@@ -2509,6 +2551,7 @@ static int64_t http_seek_internal(URLContext *h, int64_t off, int whence, int fo
 {
     HTTPContext *s = h->priv_data;
     URLContext *old_hd = NULL;
+    char *old_location = NULL;
     uint64_t old_off = s->off;
     uint64_t old_range_end = s->range_end;
     uint64_t old_chunksize = s->chunksize;
@@ -2520,6 +2563,7 @@ static int64_t http_seek_internal(URLContext *h, int64_t off, int whence, int fo
     int old_end_of_resource = s->end_of_resource;
     uint8_t old_buf[BUFFER_SIZE];
     int old_buf_size, ret;
+    int same_origin = 1;
     AVDictionary *options = NULL;
     uint8_t discard[4096];
 
@@ -2552,11 +2596,19 @@ static int64_t http_seek_internal(URLContext *h, int64_t off, int whence, int fo
     }
 
     /* if the location changed (redirect), revert to the original uri */
+    if (s->location) {
+        old_location = av_strdup(s->location);
+        if (!old_location)
+            return AVERROR(ENOMEM);
+    }
     if (strcmp(s->uri, s->location)) {
         char *new_uri;
+        same_origin = http_same_origin(s->uri, s->location);
         new_uri = av_strdup(s->uri);
-        if (!new_uri)
+        if (!new_uri) {
+            av_freep(&old_location);
             return AVERROR(ENOMEM);
+        }
         av_free(s->location);
         s->location = new_uri;
     }
@@ -2568,7 +2620,8 @@ static int64_t http_seek_internal(URLContext *h, int64_t off, int whence, int fo
     /* try to reuse existing connection for small seeks */
     int short_seek = ffurl_get_short_seek(h);
     uint64_t old_read_pos = old_off + old_buf_size;
-    if (s->hd && !s->willclose && s->range_end && short_seek > 0 &&
+    if (!force_reconnect && same_origin &&
+        s->hd && !s->willclose && s->range_end && short_seek > 0 &&
         old_read_pos + short_seek >= s->range_end)
     {
         uint64_t remaining = s->range_end - old_read_pos;
@@ -2598,11 +2651,16 @@ static int64_t http_seek_internal(URLContext *h, int64_t off, int whence, int fo
     } else {
         /* can't soft seek; always open new connection */
         av_log(h, AV_LOG_VERBOSE,
-               "hard seek from %" PRIu64 " to %" PRIu64 " (willclose=%d,"
+               "hard seek from %" PRIu64 " to %" PRIu64 " (force=%d, same_origin=%d, willclose=%d,"
                " range_end=%" PRIu64 ", short_seek=%d)\n",
-               old_off, s->off, s->willclose, s->range_end, short_seek);
-        old_hd = s->hd;
-        s->hd = NULL;
+               old_off, s->off, force_reconnect, same_origin, s->willclose, s->range_end, short_seek);
+        if (force_reconnect) {
+            ffurl_closep(&s->hd);
+            old_hd = NULL;
+        } else {
+            old_hd = s->hd;
+            s->hd = NULL;
+        }
     }
 
     if ((ret = http_open_cnx(h, &options, 1)) < 0 &&
@@ -2620,14 +2678,21 @@ static int64_t http_seek_internal(URLContext *h, int64_t off, int whence, int fo
 #if CONFIG_ZLIB
             s->compressed = old_compressed;
 #endif
+            if (old_location) {
+                av_free(s->location);
+                s->location = old_location;
+                old_location = NULL;
+            }
         }
         s->off = old_off;
         s->end_of_resource = old_end_of_resource;
+        av_freep(&old_location);
         av_dict_free(&options);
         return ret;
     }
 
 done:
+    av_freep(&old_location);
     av_dict_free(&options);
     ffurl_close(old_hd);
     return off;
