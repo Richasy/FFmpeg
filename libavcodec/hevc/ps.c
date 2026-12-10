@@ -474,6 +474,25 @@ static void hevc_vps_free(AVRefStructOpaque opaque, void *obj)
     av_freep(&vps->data);
 }
 
+static int compare_vps(const HEVCVPS *vps1, const HEVCVPS *vps2)
+{
+    if (memcmp(vps1, vps2, offsetof(HEVCVPS, hdr)))
+        return 0;
+
+    if (vps1->vps_num_hrd_parameters > 0) {
+        if (!vps1->hdr || !vps2->hdr ||
+            memcmp(vps1->hdr, vps2->hdr,
+                   vps1->vps_num_hrd_parameters * sizeof(*vps1->hdr)))
+            return 0;
+    } else if ((!vps1->hdr) != (!vps2->hdr)) {
+        return 0;
+    }
+
+    return !memcmp((const uint8_t *)vps1 + offsetof(HEVCVPS, nb_layers),
+                   (const uint8_t *)vps2 + offsetof(HEVCVPS, nb_layers),
+                   offsetof(HEVCVPS, data) - offsetof(HEVCVPS, nb_layers));
+}
+
 enum DependencyType {
     HEVC_DEP_TYPE_SAMPLE = 0,
     HEVC_DEP_TYPE_MV     = 1,
@@ -946,6 +965,11 @@ int ff_hevc_decode_nal_vps(GetBitContext *gb, AVCodecContext *avctx,
                "Overread VPS by %d bits\n", -get_bits_left(gb));
         if (ps->vps_list[vps_id])
             goto err;
+    }
+
+    if (ps->vps_list[vps_id] && compare_vps(ps->vps_list[vps_id], vps)) {
+        av_refstruct_unref(&vps);
+        return 0;
     }
 
     remove_vps(ps, vps_id);
