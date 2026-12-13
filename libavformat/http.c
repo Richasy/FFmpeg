@@ -61,7 +61,6 @@
 #define MAX_CACHED_REDIRECTS 32
 #define HTTP_SINGLE   1
 #define HTTP_MUTLI    2
-#define MAX_DATE_LEN  19
 #define WHITESPACES " \n\t\r"
 typedef enum {
     LOWER_PROTO,
@@ -197,7 +196,8 @@ static void observed_http_log(void *ctx, int level, const char *format, ...)
         ((URLContext *)ctx)->http_observer.header)
         return;
     if (class && (!strcmp(class->class_name, "http") ||
-                  !strcmp(class->class_name, "https")) &&
+                  !strcmp(class->class_name, "https") ||
+                  !strcmp(class->class_name, "httpproxy")) &&
         ((HTTPContext *)ctx)->observer_mode)
         return;
     va_start(args, format);
@@ -319,6 +319,8 @@ static int http_open_cnx_internal(URLContext *h, AVDictionary **options)
     av_url_split(proto, sizeof(proto), auth, sizeof(auth),
                  hostname, sizeof(hostname), &port,
                  path1, sizeof(path1), s->location);
+    if (strpbrk(hostname, "\r\n"))
+        return AVERROR(EINVAL);
 
     av_freep(&s->host);
     s->host = av_strdup(hostname);
@@ -395,6 +397,9 @@ static int http_open_cnx_internal(URLContext *h, AVDictionary **options)
 
     ff_url_join(buf, sizeof(buf), lower_proto, NULL, hostname, port, NULL);
 
+    if (s->hd && strcmp(s->hd->filename, buf))
+        ffurl_closep(&s->hd);
+
     if (!s->hd) {
         s->nb_connections++;
         av_log(h, AV_LOG_VERBOSE,
@@ -415,10 +420,29 @@ end:
         h, path, local_path, hoststr, auth, proxyauth);
 }
 
+static int http_is_http_error(int err)
+{
+    switch (err) {
+    case AVERROR_HTTP_BAD_REQUEST:
+    case AVERROR_HTTP_UNAUTHORIZED:
+    case AVERROR_HTTP_FORBIDDEN:
+    case AVERROR_HTTP_NOT_FOUND:
+    case AVERROR_HTTP_TOO_MANY_REQUESTS:
+    case AVERROR_HTTP_OTHER_4XX:
+    case AVERROR_HTTP_SERVER_ERROR:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
 static int http_should_reconnect(HTTPContext *s, int err)
 {
     const char *status_group;
     char http_code[4];
+
+    if (s->observer_mode)
+        return 0;
 
     switch (err) {
     case AVERROR_HTTP_BAD_REQUEST:
@@ -454,6 +478,34 @@ static int http_should_reconnect(HTTPContext *s, int err)
     snprintf(http_code, sizeof(http_code), "%d", s->http_code);
 
     return av_match_list(http_code, s->reconnect_on_http_error, ',') > 0;
+}
+
+/* Decide whether a failed forced-reconnect reopen in http_read_stream() may
+ * spend another attempt in its single retry budget. Terminal HTTP statuses,
+ * interrupts, EAGAIN, observer vetoes, and non-transient errors stop immediately. */
+static int http_should_retry_reconnect(URLContext *h, int err)
+{
+    HTTPContext *s = h->priv_data;
+
+    if (s->observer_mode || h->http_observer.before_request ||
+        h->http_observer.header)
+        return 0;
+
+    if (http_is_http_error(err))
+        return http_should_reconnect(s, err);
+
+    switch (err) {
+    case AVERROR_EXIT:
+    case AVERROR(EAGAIN):
+    case AVERROR(EINVAL):
+    case AVERROR(ENOMEM):
+    case AVERROR(ENOSYS):
+    case AVERROR_INVALIDDATA:
+    case AVERROR_PROTOCOL_NOT_FOUND:
+        return 0;
+    default:
+        return 1;
+    }
 }
 
 static char *redirect_cache_get(HTTPContext *s)
@@ -565,10 +617,20 @@ static int is_end_of_resource(HTTPContext *s, int err, uint64_t off)
             s->filesize_from_content_range <= off);
 }
 
+static int take_skip_open_retries(AVDictionary **options)
+{
+    if (!options || !av_dict_get(*options, FF_HTTP_SKIP_OPEN_RETRIES, NULL, 0))
+        return 0;
+    av_dict_set(options, FF_HTTP_SKIP_OPEN_RETRIES, NULL, 0);
+    return 1;
+}
+
 /* Return non zero if error. With end_is_eof, the caller reports the end of a
  * resource of unknown size as EOF, and the 416 that marks it is retried only
- * if reconnect_on_http_error lists 416 by number. */
-static int http_open_cnx(URLContext *h, AVDictionary **options, int end_is_eof)
+ * if reconnect_on_http_error lists 416 by number. With skip_retries, a failed
+ * request is not retried. */
+static int http_open_cnx(URLContext *h, AVDictionary **options, int end_is_eof,
+                         int skip_retries)
 {
     HTTPAuthType cur_auth_type, cur_proxy_auth_type;
     HTTPContext *s = h->priv_data;
@@ -578,11 +640,13 @@ static int http_open_cnx(URLContext *h, AVDictionary **options, int end_is_eof)
     uint64_t off = s->off;
     uint64_t filesize = s->filesize;
     uint64_t oc_filesize = s->oc_filesize;
+    int is_streamed = h->is_streamed;
     char *cached;
 
 redo:
     /* every attempt starts with the complete size known before the call */
     s->oc_filesize = oc_filesize;
+    h->is_streamed = is_streamed;
 
     cached = redirect_cache_get(s);
     if (cached) {
@@ -611,7 +675,7 @@ redo:
     s->http_code = 0;
     ret = http_open_cnx_internal(h, options);
     if (ret < 0) {
-        if (!http_should_reconnect(s, ret) ||
+        if (skip_retries || !http_should_reconnect(s, ret) ||
             (end_is_eof && is_end_of_resource(s, ret, off) &&
              !av_match_list("416", s->reconnect_on_http_error, ',')) ||
             (s->reconnect_max_retries >= 0 && conn_attempts > s->reconnect_max_retries) ||
@@ -711,6 +775,7 @@ fail:
     s->off = off;
     s->filesize = filesize;
     s->oc_filesize = oc_filesize;
+    h->is_streamed = is_streamed;
     if (s->hd)
         ffurl_closep(&s->hd);
     if (ret < 0)
@@ -719,10 +784,11 @@ fail:
 }
 
 int ff_http_do_new_request(URLContext *h, const char *uri) {
-    return ff_http_do_new_request2(h, uri, NULL);
+    return ff_http_do_new_request2(h, uri, NULL, NULL);
 }
 
-int ff_http_do_new_request2(URLContext *h, const char *uri, AVDictionary **opts)
+int ff_http_do_new_request2(URLContext *h, const char *uri, AVDictionary **opts,
+                            int *can_reopen)
 {
     HTTPContext *s = h->priv_data;
     AVDictionary *options = NULL;
@@ -785,7 +851,13 @@ int ff_http_do_new_request2(URLContext *h, const char *uri, AVDictionary **opts)
         return ret;
 
     av_log(s, AV_LOG_INFO, "Opening \'%s\' for %s\n", uri, h->flags & AVIO_FLAG_WRITE ? "writing" : "reading");
-    ret = http_open_cnx(h, &options, 0);
+    int skip_retries = take_skip_open_retries(opts);
+    int prior_reconnects = s->nb_reconnects;
+    ret = http_open_cnx(h, &options, 0, skip_retries);
+    if (ret < 0 && can_reopen &&
+        (skip_retries || s->nb_reconnects != prior_reconnects ||
+         (s->http_code >= 400 && http_should_reconnect(s, ret))))
+        *can_reopen = 0;
     av_dict_free(&options);
     return ret;
 }
@@ -953,6 +1025,7 @@ static int http_open(URLContext *h, const char *uri, int flags,
                      AVDictionary **options)
 {
     HTTPContext *s = h->priv_data;
+    int skip_retries = take_skip_open_retries(options);
     int ret;
 
     s->observer_mode = h->http_observer.header != NULL;
@@ -975,6 +1048,13 @@ static int http_open(URLContext *h, const char *uri, int flags,
     if (!s->uri)
         return AVERROR(ENOMEM);
 
+    if (s->cookies) {
+        char host[1024];
+        av_url_split(NULL, 0, NULL, 0, host, sizeof(host), NULL, NULL, 0, s->location);
+        if ((ret = ff_http_bind_cookies_to_host(&s->cookies, host)) < 0)
+            goto bail_out;
+    }
+
     if (options)
         av_dict_copy(&s->chained_options, *options, 0);
 
@@ -995,9 +1075,12 @@ static int http_open(URLContext *h, const char *uri, int flags,
     if (s->listen) {
         return http_listen(h, uri, flags, options);
     }
-    ret = http_open_cnx(h, options, 0);
+    ret = http_open_cnx(h, options, 0, skip_retries);
 bail_out:
     if (ret < 0) {
+#if CONFIG_ZLIB
+        inflateEnd(&s->inflate_stream);
+#endif
         av_dict_free(&s->chained_options);
         av_dict_free(&s->cookie_dict);
         av_dict_free(&s->redirect_cache);
@@ -1231,122 +1314,40 @@ static int parse_icy(HTTPContext *s, const char *tag, const char *p)
     return 0;
 }
 
-static int parse_http_date(const char *date_str, struct tm *buf)
-{
-    char date_buf[MAX_DATE_LEN];
-    int i, j, date_buf_len = MAX_DATE_LEN-1;
-    char *date;
-
-    // strip off any punctuation or whitespace
-    for (i = 0, j = 0; date_str[i] != '\0' && j < date_buf_len; i++) {
-        if ((date_str[i] >= '0' && date_str[i] <= '9') ||
-            (date_str[i] >= 'A' && date_str[i] <= 'Z') ||
-            (date_str[i] >= 'a' && date_str[i] <= 'z')) {
-            date_buf[j] = date_str[i];
-            j++;
-        }
-    }
-    date_buf[j] = '\0';
-    date = date_buf;
-
-    // move the string beyond the day of week
-    while ((*date < '0' || *date > '9') && *date != '\0')
-        date++;
-
-    return av_small_strptime(date, "%d%b%Y%H%M%S", buf) ? 0 : AVERROR(EINVAL);
-}
-
-static int parse_set_cookie(const char *set_cookie, AVDictionary **dict)
-{
-    char *param, *next_param, *cstr, *back;
-    char *saveptr = NULL;
-
-    if (!set_cookie[0])
-        return 0;
-
-    if (!(cstr = av_strdup(set_cookie)))
-        return AVERROR(EINVAL);
-
-    // strip any trailing whitespace
-    back = &cstr[strlen(cstr)-1];
-    while (strchr(WHITESPACES, *back)) {
-        *back='\0';
-        if (back == cstr)
-            break;
-        back--;
-    }
-
-    next_param = cstr;
-    while ((param = av_strtok(next_param, ";", &saveptr))) {
-        char *name, *value;
-        next_param = NULL;
-        param += strspn(param, WHITESPACES);
-        if ((name = av_strtok(param, "=", &value))) {
-            char *end = name + strlen(name);
-            while (end > name && strchr(WHITESPACES, end[-1]))
-                *--end = '\0';
-            if (av_dict_set(dict, name, value ? value : "", 0) < 0) {
-                av_free(cstr);
-                return -1;
-            }
-        }
-    }
-
-    av_free(cstr);
-    return 0;
-}
-
-static const char *cookie_domain(const AVDictionary *cookie_params)
-{
-    const AVDictionaryEntry *e = av_dict_get(cookie_params, "domain", NULL, 0);
-    const char *domain = e ? e->value + (e->value[0] == '.') : "";
-
-    return *domain ? domain : NULL;
-}
-
-static int host_is_ip_literal(const char *host)
-{
-    return !host[strspn(host, "0123456789.")] || strchr(host, ':');
-}
-
 static int host_in_cookie_domain(const char *host, const char *domain)
 {
     int offset = strlen(host) - strlen(domain);
 
     return offset >= 0 && !av_strcasecmp(host + offset, domain) &&
-           (!offset || (host[offset - 1] == '.' && !host_is_ip_literal(host)));
+           (!offset || (host[offset - 1] == '.' && !ff_http_host_is_ip_literal(host)));
 }
 
 static int parse_cookie(HTTPContext *s, const char *p, const char *host,
                         AVDictionary **cookies)
 {
-    AVDictionary *new_params = NULL;
+    AVDictionary *new_cookie = NULL, *new_params = NULL;
     const AVDictionaryEntry *e, *cookie_entry;
     const char *eql;
     char *name, *value;
     int len;
 
     // ensure the cookie is parsable
-    if (parse_set_cookie(p, &new_params)) {
+    if (ff_http_parse_set_cookie(p, &new_cookie, &new_params)) {
+        av_dict_free(&new_cookie);
         av_dict_free(&new_params);
         return -1;
     }
-
-    // if there is no cookie value there is nothing to parse
-    cookie_entry = av_dict_iterate(new_params, NULL);
-    if (!cookie_entry || !cookie_entry->value) {
-        av_dict_free(&new_params);
-        return -1;
-    }
+    cookie_entry = av_dict_iterate(new_cookie, NULL);
 
     // ensure the cookie is not expired or older than an existing value
     if ((e = av_dict_get(new_params, "expires", NULL, 0)) && e->value) {
         struct tm new_tm = {0};
-        if (!parse_http_date(e->value, &new_tm)) {
+        if (!ff_http_parse_date(e->value, &new_tm)) {
             AVDictionaryEntry *e2;
 
             // if the cookie has already expired ignore it
             if (av_timegm(&new_tm) < av_gettime() / 1000000) {
+                av_dict_free(&new_cookie);
                 av_dict_free(&new_params);
                 return 0;
             }
@@ -1354,31 +1355,36 @@ static int parse_cookie(HTTPContext *s, const char *p, const char *host,
             // only replace an older cookie with the same name
             e2 = av_dict_get(*cookies, cookie_entry->key, NULL, 0);
             if (e2 && e2->value) {
-                AVDictionary *old_params = NULL;
-                if (!parse_set_cookie(p, &old_params)) {
+                AVDictionary *old_cookie = NULL, *old_params = NULL;
+                if (!ff_http_parse_set_cookie(p, &old_cookie, &old_params)) {
                     e2 = av_dict_get(old_params, "expires", NULL, 0);
                     if (e2 && e2->value) {
                         struct tm old_tm = {0};
-                        if (!parse_http_date(e->value, &old_tm)) {
+                        if (!ff_http_parse_date(e->value, &old_tm)) {
                             if (av_timegm(&new_tm) < av_timegm(&old_tm)) {
+                                av_dict_free(&new_cookie);
                                 av_dict_free(&new_params);
+                                av_dict_free(&old_cookie);
                                 av_dict_free(&old_params);
                                 return -1;
                             }
                         }
                     }
                 }
+                av_dict_free(&old_cookie);
                 av_dict_free(&old_params);
             }
         }
     }
-    const char *domain = host ? cookie_domain(new_params) : NULL;
+    const char *domain = host ? ff_http_cookie_domain(new_params) : NULL;
     int host_only = host && !domain;
     if (domain && !host_in_cookie_domain(host, domain)) {
         av_log(s, AV_LOG_WARNING, "Ignoring cookie for domain %s set by %s\n", domain, host);
+        av_dict_free(&new_cookie);
         av_dict_free(&new_params);
         return 0;
     }
+    av_dict_free(&new_cookie);
     av_dict_free(&new_params);
 
     // duplicate the cookie name (dict will dupe the value)
@@ -1426,7 +1432,7 @@ static void parse_expires(HTTPContext *s, const char *p)
 {
     struct tm tm;
 
-    if (!parse_http_date(p, &tm)) {
+    if (!ff_http_parse_date(p, &tm)) {
         s->expires = av_timegm(&tm);
     }
 }
@@ -1610,7 +1616,7 @@ static int process_line(URLContext *h, char *line, int line_count, int *parsed_h
         } else if (!av_strcasecmp(tag, "Retry-After")) {
             /* The header can be either an integer that represents seconds, or a date. */
             struct tm tm;
-            int date_ret = parse_http_date(p, &tm);
+            int date_ret = ff_http_parse_date(p, &tm);
             if (!date_ret) {
                 time_t retry   = av_timegm(&tm);
                 int64_t now    = av_gettime() / 1000000;
@@ -1652,9 +1658,10 @@ static int get_cookies(HTTPContext *s, char **cookies, const char *path)
 
     *cookies = NULL;
     while ((cookie = av_strtok(next, "\n", &saveptr)) && !ret) {
-        AVDictionary *cookie_params = NULL;
+        AVDictionary *cookie_pair = NULL, *cookie_params = NULL;
         const AVDictionaryEntry *cookie_entry, *e;
-        const char *domain, *eql;
+        const char *domain;
+        int64_t expiry;
 
         next = NULL;
         // store the cookie in a dict in case it is updated in the response
@@ -1662,31 +1669,20 @@ static int get_cookies(HTTPContext *s, char **cookies, const char *path)
             av_log(s, AV_LOG_WARNING, "Unable to parse '%s'\n", cookie);
 
         // continue on to the next cookie if this one cannot be parsed
-        if (parse_set_cookie(cookie, &cookie_params))
+        if (ff_http_parse_set_cookie(cookie, &cookie_pair, &cookie_params))
             goto skip_cookie;
+        cookie_entry = av_dict_iterate(cookie_pair, NULL);
 
-        // if the cookie has no value, skip it
-        cookie_entry = av_dict_iterate(cookie_params, NULL);
-        eql = strchr(cookie, '=');
-        if (!cookie_entry || !eql || eql == cookie + strspn(cookie, WHITESPACES) ||
-            memchr(cookie, ';', eql - cookie))
+        if (av_dict_get(cookie_params, "secure", NULL, 0) && !av_stristart(s->location, "https:", NULL))
             goto skip_cookie;
-
-        for (e = cookie_entry; (e = av_dict_iterate(cookie_params, e)); )
-            if (!av_strcasecmp(e->key, "secure") && !av_stristart(s->location, "https:", NULL))
-                goto skip_cookie;
 
         // if the cookie has expired, don't add it
-        if ((e = av_dict_get(cookie_params, "expires", NULL, 0)) && e->value) {
-            struct tm tm_buf = {0};
-            if (!parse_http_date(e->value, &tm_buf)) {
-                if (av_timegm(&tm_buf) < av_gettime() / 1000000)
-                    goto skip_cookie;
-            }
-        }
+        expiry = ff_http_cookie_expiry(cookie_params);
+        if (expiry && expiry < av_gettime() / 1000000)
+            goto skip_cookie;
 
         // if no domain in the cookie assume it applied to this request
-        domain = cookie_domain(cookie_params);
+        domain = ff_http_cookie_domain(cookie_params);
         if (domain && !host_in_cookie_domain(s->host, domain))
             goto skip_cookie;
 
@@ -1715,6 +1711,7 @@ static int get_cookies(HTTPContext *s, char **cookies, const char *path)
             ret = AVERROR(ENOMEM);
 
     skip_cookie:
+        av_dict_free(&cookie_pair);
         av_dict_free(&cookie_params);
     }
 
@@ -1739,6 +1736,7 @@ static int http_read_header(URLContext *h)
 
     av_freep(&s->new_location);
     s->expires = 0;
+    s->retry_after = 0;
     s->chunksize = UINT64_MAX;
     s->filesize_from_content_range = UINT64_MAX;
     s->content_range_unknown_size = 0;
@@ -2142,8 +2140,14 @@ static int http_buf_read(URLContext *h, uint8_t *buf, int size)
             int err;
 
             do {
-                if ((err = http_get_line(s, line, sizeof(line))) < 0)
-                    return s->observer_mode && err == AVERROR_EOF ? AVERROR_INVALIDDATA : err;
+                if ((err = http_get_line(s, line, sizeof(line))) < 0) {
+                    /* The peer closed before the next chunk header. That
+                     * includes a missing terminating 0 chunk, so a clean
+                     * TCP close is not a complete chunked message. */
+                    if (err == AVERROR_EOF)
+                        return s->observer_mode ? AVERROR_INVALIDDATA : AVERROR(EIO);
+                    return err;
+                }
             } while (!*line);    /* skip CR LF from last chunk */
 
             if (s->observer_mode) {
@@ -2175,11 +2179,12 @@ static int http_buf_read(URLContext *h, uint8_t *buf, int size)
                     } while (*trailer);
                     s->chunkend = 1;
                     return AVERROR_EOF;
-                } else if (s->multiple_requests) {
-                    do {
-                        if ((err = http_get_line(s, line, sizeof(line))) < 0)
-                            return err;
-                    } while (*line);
+                }
+                do {
+                    if ((err = http_get_line(s, line, sizeof(line))) < 0)
+                        return err == AVERROR_EOF ? AVERROR(EIO) : err;
+                } while (*line);
+                if (s->multiple_requests) {
                     s->chunkend = !more;
                 } else {
                     av_log(h, AV_LOG_DEBUG, "Last chunk received, closing conn\n");
@@ -2217,9 +2222,18 @@ static int http_buf_read(URLContext *h, uint8_t *buf, int size)
         if (s->observer_mode && s->chunksize != UINT64_MAX &&
             (!len || len == AVERROR_EOF))
             return AVERROR_INVALIDDATA;
+        /* A chunk body that stops short of its declared size is not a
+         * clean end, even when the resource length is unknown. */
+        if (s->chunksize != UINT64_MAX && s->chunksize > 0 &&
+            (!len || len == AVERROR_EOF)) {
+            av_log(h, AV_LOG_ERROR,
+                   "Chunked encoding ended %"PRIu64" bytes early\n",
+                   s->chunksize);
+            return AVERROR(EIO);
+        }
         if ((!len || len == AVERROR_EOF) &&
-            (!s->willclose || s->chunksize == UINT64_MAX) && s->off < target_end &&
-            (!s->observer_mode || target_end != UINT64_MAX)) {
+            (!s->willclose || s->chunksize == UINT64_MAX) &&
+            target_end != UINT64_MAX && s->off < target_end) {
             av_log(h, AV_LOG_ERROR,
                    "Stream ends prematurely at %"PRIu64", should be %"PRIu64"\n",
                    s->off, target_end
@@ -2295,17 +2309,26 @@ static int http_read_stream(URLContext *h, uint8_t *buf, int size)
     int reconnect_delay = 0;
     int reconnect_delay_total = 0;
     int conn_attempts = 1;
+    int reconnecting = 0;
+    uint64_t target = 0;
 
     if (s->end_of_resource)
         return AVERROR_EOF;
 
-    if (!s->hd)
-        return s->off < requested_end(s) ? AVERROR(EIO) : AVERROR_EOF;
-
-    if (s->end_chunked_post && !s->end_header) {
+    if (s->hd && s->end_chunked_post && !s->end_header) {
         err = http_read_header(h);
         if (err < 0)
             return err;
+    }
+
+    /* A HEAD response describes the resource without carrying a body. */
+    if (!s->is_connected_server && s->method && !av_strcasecmp(s->method, "HEAD"))
+        return AVERROR_EOF;
+
+    if (!s->hd) {
+        uint64_t file_end = requested_end(s);
+        return file_end != UINT64_MAX && s->off < file_end
+               ? AVERROR(EIO) : AVERROR_EOF;
     }
 
 #if CONFIG_ZLIB
@@ -2318,45 +2341,65 @@ retry:
     if (s->observer_mode)
         return read_ret;
     while (read_ret < 0) {
-        uint64_t target = h->is_streamed ? 0 : s->off;
         uint64_t file_end = requested_end(s);
-        bool is_premature = file_end > 0 && s->off < file_end;
+        /* Unknown length: a clean close is EOF. A transport error still
+         * means bytes are missing, so reconnect can recover them. */
+        bool is_premature = file_end > 0 && s->off < file_end &&
+                            (file_end != UINT64_MAX ||
+                             read_ret != AVERROR_EOF);
 
-        if (read_ret == AVERROR_EXIT)
-            break;
-        else if (read_ret == AVERROR(EAGAIN)) {
-            /* send new request for more data on existing connection */
-            AVDictionary *options = NULL;
-            if (s->willclose)
-                ffurl_closep(&s->hd);
-            s->initial_requests = 0; /* continue streaming uninterrupted from now on */
-            read_ret = http_open_cnx(h, &options, 1);
-            av_dict_free(&options);
-            if (read_ret == 0)
-                goto retry;
-            if (http_end_of_resource(s, read_ret)) {
-                read_ret = AVERROR_EOF;
-                break;
-            }
+        if (!reconnecting) {
             if (read_ret == AVERROR_EXIT)
                 break;
-        }
+            else if (read_ret == AVERROR(EAGAIN)) {
+                /* send new request for more data on existing connection */
+                AVDictionary *options = NULL;
+                if (s->willclose)
+                    ffurl_closep(&s->hd);
+                s->initial_requests = 0; /* continue streaming uninterrupted from now on */
+                read_ret = http_open_cnx(h, &options, 1, 0);
+                av_dict_free(&options);
+                if (read_ret == 0)
+                    goto retry;
+                if (http_end_of_resource(s, read_ret)) {
+                    read_ret = AVERROR_EOF;
+                    break;
+                }
+                if (read_ret == AVERROR_EXIT)
+                    break;
+            }
 
-        if (h->is_streamed && !s->reconnect_streamed)
-            break;
-
-        if (!(s->reconnect && is_premature) &&
-            !(s->reconnect_at_eof && read_ret == AVERROR_EOF)) {
-            if (is_premature)
-                return AVERROR(EIO);
-            else
+            if (h->is_streamed && !s->reconnect_streamed)
                 break;
+
+            if (!(s->reconnect && is_premature) &&
+                !(s->reconnect_at_eof && read_ret == AVERROR_EOF)) {
+                if (is_premature)
+                    return AVERROR(EIO);
+                else
+                    break;
+            }
+
+            target = h->is_streamed ? 0 : s->off;
         }
 
-        if (reconnect_delay > s->reconnect_delay_max || (s->reconnect_max_retries >= 0 && conn_attempts > s->reconnect_max_retries) ||
-            reconnect_delay_total > s->reconnect_delay_total_max ||
-            reconnect_delay > s->reconnect_delay_total_max - reconnect_delay_total)
-            return AVERROR(EIO);
+        if ((s->reconnect_max_retries >= 0 && conn_attempts > s->reconnect_max_retries) ||
+            reconnect_delay_total > s->reconnect_delay_total_max)
+            goto reconnect_fail;
+
+        if (reconnecting && s->respect_retry_after && s->retry_after > 0) {
+            if (s->retry_after > (unsigned int)s->reconnect_delay_max ||
+                s->retry_after > (unsigned int)(s->reconnect_delay_total_max - reconnect_delay_total)) {
+                s->retry_after = 0;
+                goto reconnect_fail;
+            }
+            reconnect_delay = s->retry_after;
+            s->retry_after = 0;
+            s->nb_retries++;
+        } else if (reconnect_delay > s->reconnect_delay_max ||
+                   reconnect_delay > s->reconnect_delay_total_max - reconnect_delay_total) {
+            goto reconnect_fail;
+        }
 
         av_log(h, AV_LOG_WARNING, "Will %s at %"PRIu64" in %d second(s), error=%s.\n", s->willclose ? "reconnect" : "retry",
                s->off, reconnect_delay, av_err2str(read_ret));
@@ -2367,8 +2410,17 @@ retry:
         reconnect_delay = 1 + 2*reconnect_delay;
         conn_attempts++;
         seek_ret = http_seek_internal(h, target, SEEK_SET, 1);
-        if (seek_ret < 0)
-            return seek_ret;
+        if (seek_ret < 0) {
+            if (!http_should_retry_reconnect(h, (int)seek_ret))
+                return (int)seek_ret;
+            /* http_seek_internal() skips http_open_cnx() retries on forced
+             * reconnects so this single bounded loop owns transient reopen
+             * failures. Map a headerless EOF to EIO so a dropped reconnect is
+             * never reported as clean EOF. */
+            read_ret = seek_ret == AVERROR_EOF ? AVERROR(EIO) : (int)seek_ret;
+            reconnecting = 1;
+            continue;
+        }
         if (seek_ret != target) {
             ffurl_closep(&s->hd);
             av_log(h, AV_LOG_ERROR, "Failed to reconnect at %"PRIu64".\n", target);
@@ -2379,10 +2431,16 @@ retry:
             break;
         }
 
+        reconnecting = 0;
         read_ret = http_buf_read(h, buf, size);
     }
 
     return read_ret;
+
+reconnect_fail:
+    if (http_is_http_error(read_ret))
+        return http_end_of_resource(s, read_ret) ? AVERROR_EOF : read_ret;
+    return AVERROR(EIO);
 }
 
 // Like http_read_stream(), but no short reads.
@@ -2561,6 +2619,7 @@ static int64_t http_seek_internal(URLContext *h, int64_t off, int whence, int fo
     int old_compressed = s->compressed;
 #endif
     int old_end_of_resource = s->end_of_resource;
+    int old_is_streamed = h->is_streamed;
     uint8_t old_buf[BUFFER_SIZE];
     int old_buf_size, ret;
     int same_origin = 1;
@@ -2640,11 +2699,12 @@ static int64_t http_seek_internal(URLContext *h, int64_t off, int whence, int fo
             remaining -= ret;
         }
 
-        ret = http_open_cnx(h, &options, 1);
+        ret = http_open_cnx(h, &options, 1, 0);
         if (ret >= 0 || http_end_of_resource(s, ret)) {
             goto done;
         } else {
             /* fall back to normal reconnection */
+            h->is_streamed = old_is_streamed;
             ffurl_closep(&s->hd);
             old_hd = NULL;
         }
@@ -2663,8 +2723,10 @@ static int64_t http_seek_internal(URLContext *h, int64_t off, int whence, int fo
         }
     }
 
-    if ((ret = http_open_cnx(h, &options, 1)) < 0 &&
-        !http_end_of_resource(s, ret)) {
+    if ((ret = http_open_cnx(h, &options, 1, force_reconnect)) < 0 &&
+        ((force_reconnect && s->reconnect_on_http_error &&
+          av_match_list("416", s->reconnect_on_http_error, ',') > 0) ||
+         !http_end_of_resource(s, ret))) {
         /* if it fails, continue on old connection if possible */
         if (old_hd) {
             memcpy(s->buffer, old_buf, old_buf_size);
@@ -2686,6 +2748,7 @@ static int64_t http_seek_internal(URLContext *h, int64_t off, int whence, int fo
         }
         s->off = old_off;
         s->end_of_resource = old_end_of_resource;
+        h->is_streamed = old_is_streamed;
         av_freep(&old_location);
         av_dict_free(&options);
         return ret;
@@ -2783,6 +2846,11 @@ static int http_proxy_close(URLContext *h)
     HTTPContext *s = h->priv_data;
     if (s->hd)
         ffurl_closep(&s->hd);
+#if CONFIG_ZLIB
+    inflateEnd(&s->inflate_stream);
+#endif
+    av_dict_free(&s->cookie_dict);
+    av_freep(&s->new_location);
     return 0;
 }
 
@@ -2796,6 +2864,8 @@ static int http_proxy_open(URLContext *h, const char *uri, int flags)
     HTTPAuthType cur_auth_type;
     char *authstr;
 
+    s->observer_mode = !!h->http_observer.header;
+
     if( s->seekable == 1 )
         h->is_streamed = 0;
     else
@@ -2807,6 +2877,9 @@ static int http_proxy_open(URLContext *h, const char *uri, int flags)
     path = pathbuf;
     if (*path == '/')
         path++;
+    for (const char *p = path; *p; p++)
+        if ((uint8_t)*p <= ' ' || *p == 0x7f)
+            return AVERROR(EINVAL);
 
     ff_url_join(lower_url, sizeof(lower_url), "tcp", NULL, hostname, port,
                 NULL);
@@ -2815,7 +2888,7 @@ redo:
                                &h->interrupt_callback, NULL,
                                h->protocol_whitelist, h->protocol_blacklist, h);
     if (ret < 0)
-        return ret;
+        goto fail;
 
     authstr = ff_http_auth_create_response(&s->proxy_auth_state, auth,
                                            path, "CONNECT");
@@ -2875,14 +2948,40 @@ static int http_proxy_write(URLContext *h, const uint8_t *buf, int size)
     return ffurl_write(s->hd, buf, size);
 }
 
+/* A CONNECT tunnel is an unbounded byte stream, so the Content-Length,
+ * chunked and premature-end handling in http_buf_read() does not apply.
+ * Forward any bytes buffered together with the CONNECT reply first, then
+ * pass reads (and EOF) through from the underlying connection. */
+static int http_proxy_read(URLContext *h, uint8_t *buf, int size)
+{
+    HTTPContext *s = h->priv_data;
+    int len;
+
+    if (!s->hd)
+        return AVERROR(EIO);
+
+    len = s->buf_end - s->buf_ptr;
+    if (len > 0) {
+        if (len > size)
+            len = size;
+        memcpy(buf, s->buf_ptr, len);
+        s->buf_ptr += len;
+        return len;
+    }
+    return ffurl_read(s->hd, buf, size);
+}
+
+HTTP_CLASS(httpproxy);
+
 const URLProtocol ff_httpproxy_protocol = {
     .name                = "httpproxy",
     .url_open            = http_proxy_open,
-    .url_read            = http_buf_read,
+    .url_read            = http_proxy_read,
     .url_write           = http_proxy_write,
     .url_close           = http_proxy_close,
     .url_get_file_handle = http_get_file_handle,
     .priv_data_size      = sizeof(HTTPContext),
+    .priv_data_class     = &httpproxy_context_class,
     .flags               = URL_PROTOCOL_FLAG_NETWORK,
 };
 #endif /* CONFIG_HTTPPROXY_PROTOCOL */

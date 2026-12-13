@@ -51,6 +51,7 @@ typedef struct TestContext {
     void *binary2;
     int binary_size2;
     int64_t num64;
+    uint64_t unum64;
     float flt;
     double dbl;
     char *escape;
@@ -182,6 +183,34 @@ int main(void)
 
     av_log_set_level(AV_LOG_DEBUG);
     av_log_set_callback(log_callback_help);
+
+    {
+        AVOption options[] = {
+            { "value", NULL, offsetof(TestContext, num64), AV_OPT_TYPE_INT64,
+              { .i64 = 0 }, INT64_MIN, (double)INT64_MAX },
+            { NULL }
+        };
+        AVClass class = test_class;
+        TestContext test_ctx = { .class = &class };
+        int ret;
+
+        class.option = options;
+        ret = av_opt_set(&test_ctx, "value", "9007199254740993", 0);
+        printf("int64 literal: %d %"PRId64"\n", ret, test_ctx.num64);
+        ret = av_opt_set(&test_ctx, "value", "-9223372036854775807", 0);
+        printf("negative int64 literal: %d %"PRId64"\n", ret, test_ctx.num64);
+        options[0].max = 9007199254740992.0;
+        ret = av_opt_set(&test_ctx, "value", "9007199254740993", 0);
+        printf("int64 rounded endpoint: %d %"PRId64"\n", ret, test_ctx.num64);
+        options[0].offset = offsetof(TestContext, unum64);
+        options[0].type   = AV_OPT_TYPE_UINT64;
+        options[0].min    = 0;
+        options[0].max    = (double)UINT64_MAX;
+        ret = av_opt_set(&test_ctx, "value", "18446744073709551613", 0);
+        printf("uint64 literal: %d %"PRIu64"\n", ret, test_ctx.unum64);
+        ret = av_opt_set(&test_ctx, "value", "18446744073709551616", 0);
+        printf("uint64 literal overflow: %d %"PRIu64"\n", ret, test_ctx.unum64);
+    }
 
     printf("Testing default values\n");
     {
@@ -479,6 +508,10 @@ int main(void)
             "toggle=100",
             "toggle==1",
             "flags=+mu-lame : num=42: toggle=0",
+            "flags=+1.5",
+            "flags=-1.5",
+            "flags=+100000000000000000000",
+            "flags=-100000000000000000000",
             "num=42 : string=blahblah",
             "rational=0 : rational=1/2 : rational=1/-1",
             "rational=-1/0",
@@ -549,7 +582,9 @@ int main(void)
         av_log_set_level(AV_LOG_QUIET);
 
         for (i=0; i < FF_ARRAY_ELEMS(options); i++) {
-            int silence_log = !strcmp(options[i], "rational=-1/0"); // inf formatting differs between platforms
+            // inf formatting differs between platforms, and so may %f of 1e20
+            int silence_log = !strcmp(options[i], "rational=-1/0") ||
+                              strstr(options[i], "100000000000000000000");
             av_log(&test_ctx, AV_LOG_DEBUG, "Setting options string '%s'\n", options[i]);
             if (silence_log)
                 av_log_set_callback(NULL);
@@ -559,6 +594,8 @@ int main(void)
                 printf("OK    '%s'\n", options[i]);
             av_log_set_callback(log_callback_help);
         }
+        // a rejected +x/-x flags update must leave the value untouched
+        printf("flags=%d\n", test_ctx.flags);
         av_opt_free(&test_ctx);
     }
 

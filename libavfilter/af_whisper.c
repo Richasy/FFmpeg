@@ -34,6 +34,7 @@
 #include "libavfilter/audio.h"
 #include "libavutil/mem.h"
 #include "libavutil/avstring.h"
+#include "libavutil/bprint.h"
 #include "libavutil/internal.h"
 #include "libavformat/avio.h"
 #include "libavutil/thread.h"
@@ -208,27 +209,64 @@ static int is_hallucination(const char *text)
     return 0;
 }
 
-/* Escape a string for JSON: \ → \\, " → \", control chars → \uXXXX */
-static char *json_escape(const char *s)
+/* Append a JSON-escaped string (without outer quotes) to bp:
+ * \ -> \\, " -> \", control chars -> \b/\f/\n/\r/\t/\uXXXX. */
+static void bprint_json_escaped(AVBPrint *bp, const char *s)
 {
-    size_t len = strlen(s);
-    /* Worst case: every char needs \uXXXX (6 bytes) + NUL */
-    char *out = av_malloc(len * 6 + 1);
-    if (!out)
-        return NULL;
-    char *p = out;
     for (; *s; s++) {
         unsigned char c = (unsigned char)*s;
-        if (c == '"')       { *p++ = '\\'; *p++ = '"'; }
-        else if (c == '\\') { *p++ = '\\'; *p++ = '\\'; }
-        else if (c == '\n') { *p++ = '\\'; *p++ = 'n'; }
-        else if (c == '\r') { *p++ = '\\'; *p++ = 'r'; }
-        else if (c == '\t') { *p++ = '\\'; *p++ = 't'; }
-        else if (c < 0x20)  { p += snprintf(p, 7, "\\u%04x", c); }
-        else                { *p++ = c; }
+        if (c == '"')       av_bprintf(bp, "\\\"");
+        else if (c == '\\') av_bprintf(bp, "\\\\");
+        else if (c == '\b') av_bprintf(bp, "\\b");
+        else if (c == '\f') av_bprintf(bp, "\\f");
+        else if (c == '\n') av_bprintf(bp, "\\n");
+        else if (c == '\r') av_bprintf(bp, "\\r");
+        else if (c == '\t') av_bprintf(bp, "\\t");
+        else if (c < 0x20)  av_bprintf(bp, "\\u%04x", c);
+        else                av_bprint_chars(bp, (char)c, 1);
     }
-    *p = '\0';
-    return out;
+}
+
+static void write_destination_segment(AVFilterContext *ctx, int64_t start_t,
+                                      int64_t end_t, const char *text,
+                                      const char *detected_language)
+{
+    WhisperContext *wctx = ctx->priv;
+    AVBPrint bp;
+
+    if (!wctx->avio_context)
+        return;
+
+    av_bprint_init(&bp, 0, AV_BPRINT_SIZE_UNLIMITED);
+
+    if (!av_strcasecmp(wctx->format, "srt")) {
+        av_bprintf(&bp,
+                   "%d\n%02" PRId64 ":%02" PRId64 ":%02" PRId64 ",%03" PRId64
+                   " --> %02" PRId64 ":%02" PRId64 ":%02" PRId64 ",%03" PRId64 "\n%s\n\n",
+                   wctx->index, start_t / 3600000,
+                   (start_t / 60000) % 60, (start_t / 1000) % 60,
+                   start_t % 1000, end_t / 3600000, (end_t / 60000) % 60,
+                   (end_t / 1000) % 60, end_t % 1000, text);
+    } else if (!av_strcasecmp(wctx->format, "json")) {
+        av_bprintf(&bp, "{\"start\":%" PRId64 ",\"end\":%" PRId64 ",\"text\":\"",
+                   start_t, end_t);
+        bprint_json_escaped(&bp, text);
+        av_bprintf(&bp, "\",\"language\":\"");
+        bprint_json_escaped(&bp, detected_language ? detected_language : "unknown");
+        av_bprintf(&bp, "\"}\n");
+    } else {
+        av_bprintf(&bp, "%s\n", text);
+    }
+
+    if (av_bprint_is_complete(&bp) && bp.len <= INT_MAX) {
+        if (!av_strcasecmp(wctx->format, "srt"))
+            wctx->index++;
+        avio_write(wctx->avio_context, (const unsigned char *)bp.str, (int)bp.len);
+    } else {
+        av_log(ctx, AV_LOG_ERROR, "Failed to allocate whisper destination output\n");
+    }
+
+    av_bprint_finalize(&bp, NULL);
 }
 
 /* Find the first frame in the chunk where audio energy crosses a
@@ -450,6 +488,8 @@ static void *whisper_infer_thread(void *arg)
                                   transcription_processors(wctx, n_samples)) != 0) {
             av_log(ctx, AV_LOG_ERROR, "Failed to process audio with whisper.cpp (async)\n");
         } else {
+            const int lang_id = whisper_full_lang_id(wctx->ctx_wsp);
+            const char *detected_language = lang_id >= 0 ? whisper_lang_str(lang_id) : NULL;
             const int n_segments = whisper_full_n_segments(wctx->ctx_wsp);
 
             /* Compute energy onset once per chunk for the no-VAD DTW path.
@@ -461,13 +501,20 @@ static void *whisper_infer_thread(void *arg)
             int first_emitted = 1;
 
             /* Build JSON array: [{"s":ms,"e":ms,"t":"text"}, ...] */
-            segments_json = av_strdup("[");
+            AVBPrint segments_bp;
+            int emitted_segments = 0;
+            av_bprint_init(&segments_bp, 0, AV_BPRINT_SIZE_UNLIMITED);
+            av_bprint_chars(&segments_bp, '[', 1);
 
             for (int i = 0; i < n_segments; ++i) {
                 const char *text = whisper_full_get_segment_text(wctx->ctx_wsp, i);
+                if (!text)
+                    continue;
                 if (av_isspace(text[0]))
                     text++;
                 char *text_cleaned = av_strireplace(text, "[BLANK_AUDIO]", "");
+                if (!text_cleaned)
+                    continue;
 
                 if (av_strnlen(text_cleaned, 1) == 0) {
                     av_freep(&text_cleaned);
@@ -563,57 +610,35 @@ static void *whisper_infer_thread(void *arg)
                 av_log(ctx, AV_LOG_DEBUG, "  [%" PRId64 "-%" PRId64 "]: \"%s\"\n",
                        abs_start, abs_end, text_cleaned);
 
-                char *escaped = json_escape(text_cleaned);
-                char *entry = av_asprintf("%s{\"s\":%" PRId64 ",\"e\":%" PRId64 ",\"t\":\"%s\"}",
-                                          strcmp(segments_json, "[") == 0 ? "" : ",",
-                                          abs_start, abs_end, escaped);
-                av_freep(&escaped);
+                av_bprintf(&segments_bp, "%s{\"s\":%" PRId64 ",\"e\":%" PRId64 ",\"t\":\"",
+                           emitted_segments ? "," : "", abs_start, abs_end);
+                bprint_json_escaped(&segments_bp, text_cleaned);
+                av_bprintf(&segments_bp, "\"}");
+                emitted_segments++;
 
-                char *new_json = av_asprintf("%s%s", segments_json, entry);
-                av_freep(&segments_json);
-                av_freep(&entry);
-                segments_json = new_json;
-
-                if (wctx->avio_context) {
-                    const int64_t start_t = abs_start;
-                    const int64_t end_t = abs_end;
-                    char *buf = NULL;
-
-                    if (!av_strcasecmp(wctx->format, "srt")) {
-                        buf = av_asprintf(
-                            "%d\n%02" PRId64 ":%02" PRId64 ":%02" PRId64 ",%03" PRId64
-                            " --> %02" PRId64 ":%02" PRId64 ":%02" PRId64 ",%03" PRId64 "\n%s\n\n",
-                            wctx->index, start_t / 3600000,
-                            (start_t / 60000) % 60, (start_t / 1000) % 60,
-                            start_t % 1000, end_t / 3600000, (end_t / 60000) % 60,
-                            (end_t / 1000) % 60, end_t % 1000, text_cleaned);
-                        wctx->index++;
-                    } else if (!av_strcasecmp(wctx->format, "json")) {
-                        buf = av_asprintf("{\"start\":%" PRId64 ",\"end\":%" PRId64 ",\"text\":\"%s\"}\n",
-                                          start_t, end_t, text_cleaned);
-                    } else {
-                        buf = av_asprintf("%s\n", text_cleaned);
-                    }
-
-                    if (buf) {
-                        avio_write(wctx->avio_context, buf, strlen(buf));
-                        av_freep(&buf);
-                    }
-                }
+                write_destination_segment(ctx, abs_start, abs_end, text_cleaned,
+                                          detected_language);
 
                 av_freep(&text_cleaned);
             }
 
             /* Close JSON array */
-            char *closed = av_asprintf("%s]", segments_json);
-            av_freep(&segments_json);
-            segments_json = closed;
+            av_bprint_chars(&segments_bp, ']', 1);
 
-            lock_detected_language(ctx, segments_json);
+            if (av_bprint_is_complete(&segments_bp)) {
+                lock_detected_language(ctx, segments_bp.str);
 
-            /* If only "[]", set to NULL (no valid segments) */
-            if (strcmp(segments_json, "[]") == 0)
-                av_freep(&segments_json);
+                /* If only "[]", keep NULL (no valid segments) */
+                if (emitted_segments > 0 && strcmp(segments_bp.str, "[]") != 0) {
+                    if (av_bprint_finalize(&segments_bp, &segments_json) < 0)
+                        segments_json = NULL;
+                } else {
+                    av_bprint_finalize(&segments_bp, NULL);
+                }
+            } else {
+                av_log(ctx, AV_LOG_ERROR, "Failed to allocate whisper segments JSON\n");
+                av_bprint_finalize(&segments_bp, NULL);
+            }
         }
 
         ff_mutex_lock(&wctx->infer_mutex);
@@ -1106,6 +1131,8 @@ static void run_transcription(AVFilterContext *ctx, AVFrame *frame, int samples)
         return;
     }
 
+    const int lang_id = whisper_full_lang_id(wctx->ctx_wsp);
+    const char *detected_language = lang_id >= 0 ? whisper_lang_str(lang_id) : NULL;
     const int n_segments = whisper_full_n_segments(wctx->ctx_wsp);
 
     /* Compute energy onset once for the no-VAD DTW path; applied to the
@@ -1115,13 +1142,20 @@ static void run_transcription(AVFilterContext *ctx, AVFrame *frame, int samples)
         energy_onset_ms = find_energy_onset_ms(wctx->audio_buffer, samples);
     int first_emitted = 1;
 
-    char *segments_json = av_strdup("[");
+    AVBPrint segments_bp;
+    int emitted_segments = 0;
+    av_bprint_init(&segments_bp, 0, AV_BPRINT_SIZE_UNLIMITED);
+    av_bprint_chars(&segments_bp, '[', 1);
 
     for (int i = 0; i < n_segments; ++i) {
         const char *text = whisper_full_get_segment_text(wctx->ctx_wsp, i);
+        if (!text)
+            continue;
         if (av_isspace(text[0]))
             text++;
         char *text_cleaned = av_strireplace(text, "[BLANK_AUDIO]", "");
+        if (!text_cleaned)
+            continue;
 
         if (av_strnlen(text_cleaned, 1) == 0) {
             av_freep(&text_cleaned);
@@ -1159,62 +1193,35 @@ static void run_transcription(AVFilterContext *ctx, AVFrame *frame, int samples)
         av_log(ctx, AV_LOG_DEBUG, "  [%" PRId64 "-%" PRId64 "]: \"%s\"\n",
                abs_start, abs_end, text_cleaned);
 
-        char *escaped = json_escape(text_cleaned);
-        char *entry = av_asprintf("%s{\"s\":%" PRId64 ",\"e\":%" PRId64 ",\"t\":\"%s\"}",
-                                  strcmp(segments_json, "[") == 0 ? "" : ",",
-                                  abs_start, abs_end, escaped);
-        av_freep(&escaped);
+        av_bprintf(&segments_bp, "%s{\"s\":%" PRId64 ",\"e\":%" PRId64 ",\"t\":\"",
+                   emitted_segments ? "," : "", abs_start, abs_end);
+        bprint_json_escaped(&segments_bp, text_cleaned);
+        av_bprintf(&segments_bp, "\"}");
+        emitted_segments++;
 
-        char *new_json = av_asprintf("%s%s", segments_json, entry);
-        av_freep(&segments_json);
-        av_freep(&entry);
-        segments_json = new_json;
-
-        if (wctx->avio_context) {
-            const int64_t start_t = abs_start;
-            const int64_t end_t = abs_end;
-            char *buf = NULL;
-
-            if (!av_strcasecmp(wctx->format, "srt")) {
-                buf =
-                    av_asprintf
-                    ("%d\n%02" PRId64 ":%02" PRId64 ":%02" PRId64 ",%03" PRId64 " --> %02" PRId64 ":%02" PRId64 ":%02" PRId64 ",%03" PRId64 "\n%s\n\n",
-                     wctx->index, start_t / 3600000,
-                     (start_t / 60000) % 60, (start_t / 1000) % 60,
-                     start_t % 1000, end_t / 3600000, (end_t / 60000) % 60,
-                     (end_t / 1000) % 60, end_t % 1000, text_cleaned);
-
-                wctx->index++;
-            } else if (!av_strcasecmp(wctx->format, "json")) {
-                buf = av_asprintf("{\"start\":%" PRId64 ",\"end\":%" PRId64 ",\"text\":\"%s\"}\n", start_t, end_t, text_cleaned);
-            } else
-                buf = av_asprintf("%s\n", text_cleaned);
-
-            if (buf) {
-                avio_write(wctx->avio_context, buf, strlen(buf));
-                av_freep(&buf);
-            }
-        }
+        write_destination_segment(ctx, abs_start, abs_end, text_cleaned,
+                                  detected_language);
 
         av_freep(&text_cleaned);
     }
 
     /* Close JSON array */
-    char *closed = av_asprintf("%s]", segments_json);
-    av_freep(&segments_json);
-    segments_json = closed;
+    av_bprint_chars(&segments_bp, ']', 1);
 
-    lock_detected_language(ctx, segments_json);
+    if (av_bprint_is_complete(&segments_bp)) {
+        lock_detected_language(ctx, segments_bp.str);
 
-    AVDictionary **metadata = &frame->metadata;
-    if (metadata && strcmp(segments_json, "[]") != 0) {
-        av_dict_set(metadata, "lavfi.whisper.segments", segments_json, 0);
+        AVDictionary **metadata = &frame->metadata;
+        if (metadata && emitted_segments > 0 && strcmp(segments_bp.str, "[]") != 0)
+            av_dict_set(metadata, "lavfi.whisper.segments", segments_bp.str, 0);
+    } else {
+        av_log(ctx, AV_LOG_ERROR, "Failed to allocate whisper segments JSON\n");
     }
-    av_freep(&segments_json);
+    av_bprint_finalize(&segments_bp, NULL);
 
     if (wctx->audio_buffer_fill_size > samples) {
-        memcpy(wctx->audio_buffer, wctx->audio_buffer + samples,
-               (wctx->audio_buffer_fill_size - samples) * sizeof(*wctx->audio_buffer));
+        memmove(wctx->audio_buffer, wctx->audio_buffer + samples,
+                (wctx->audio_buffer_fill_size - samples) * sizeof(*wctx->audio_buffer));
         wctx->audio_buffer_start_ms += duration * 1000;
     }
     wctx->audio_buffer_fill_size -= samples;
