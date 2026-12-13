@@ -816,6 +816,579 @@ fail:
     return ret < 0 ? ret : srv.result;
 }
 
+typedef struct HeaderlessEOFServer {
+    int listener;
+    int unknown_length;
+    int recover_after;   /* 0 = never recover; >0 = recover on this reconnect index */
+    int max_reconnects;  /* 0 = accept until wakeup */
+    int reconnects;
+    int result;
+    FFNetWakeup wakeup;
+} HeaderlessEOFServer;
+
+static void *serve_headerless_eof(void *opaque)
+{
+    static const char initial_known_len[] =
+        "HTTP/1.1 200 OK\r\n"
+        "Content-Length: 64\r\n"
+        "Accept-Ranges: bytes\r\n"
+        "Connection: close\r\n"
+        "\r\n"
+        "01234567";
+    static const char initial_chunked_truncated[] =
+        "HTTP/1.1 200 OK\r\n"
+        "Transfer-Encoding: chunked\r\n"
+        "Accept-Ranges: bytes\r\n"
+        "Connection: close\r\n"
+        "\r\n"
+        "10\r\n01234567";
+    static const char recovery_response[] =
+        "HTTP/1.1 206 Partial Content\r\n"
+        "Content-Range: bytes 8-63/64\r\n"
+        "Content-Length: 56\r\n"
+        "Connection: close\r\n"
+        "\r\n"
+        "89abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ01";
+    HeaderlessEOFServer *server = opaque;
+    char request[4096] = "";
+    int client = accept_client(server->listener);
+    int result = 0;
+
+    if (client < 0) {
+        result = client;
+        goto out;
+    }
+
+    result = read_request(client, request, sizeof(request));
+    if (result >= 0) {
+        result = write_response(client, server->unknown_length
+                                ? initial_chunked_truncated
+                                : initial_known_len);
+    }
+    closesocket(client);
+    if (result < 0)
+        goto out;
+
+    while (!server->max_reconnects || server->reconnects < server->max_reconnects) {
+        int wait_ret;
+
+        if (server->max_reconnects) {
+            client = accept_client(server->listener);
+            if (client < 0) {
+                result = client;
+                break;
+            }
+        } else {
+            do {
+                wait_ret = ff_network_wait_fd_wakeup(server->listener, 0,
+                                                     IO_TIMEOUT_US / 1000,
+                                                     &server->wakeup);
+            } while (wait_ret == AVERROR(EINTR));
+            if (wait_ret == AVERROR_EXIT)
+                break;
+            if (wait_ret < 0) {
+                result = wait_ret;
+                break;
+            }
+            client = accept(server->listener, NULL, NULL);
+            if (client < 0) {
+                result = ff_neterrno();
+                break;
+            }
+            if (ff_socket_nonblock(client, 1) < 0) {
+                closesocket(client);
+                result = AVERROR(EIO);
+                break;
+            }
+        }
+
+        server->reconnects++;
+        memset(request, 0, sizeof(request));
+        result = read_request(client, request, sizeof(request));
+        if (result >= 0 && !av_stristr(request, "\r\nRange: bytes=8-"))
+            result = AVERROR_INVALIDDATA;
+        if (result >= 0 && server->recover_after &&
+            server->reconnects == server->recover_after) {
+            result = write_response(client, recovery_response);
+        }
+        closesocket(client);
+        if (result < 0 || (server->recover_after &&
+                           server->reconnects == server->recover_after))
+            break;
+    }
+
+out:
+    closesocket(server->listener);
+    server->result = result;
+    return NULL;
+}
+
+static int test_reconnect_recovers_headerless_eof(void)
+{
+    static const char expected[64] =
+        "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ01";
+    HeaderlessEOFServer server = {
+        .listener = -1,
+        .recover_after = 2,
+        .max_reconnects = 2,
+    };
+    AVDictionary *options = NULL;
+    AVIOContext *input = NULL;
+    pthread_t server_thread;
+    char url[128];
+    uint8_t received[64] = { 0 };
+    int total = 0;
+    int port, ret;
+
+    server.listener = open_listener(&port);
+    if (server.listener < 0)
+        return server.listener;
+
+    ret = pthread_create(&server_thread, NULL, serve_headerless_eof, &server);
+    if (ret) {
+        closesocket(server.listener);
+        return AVERROR(ret);
+    }
+
+    snprintf(url, sizeof(url), "http://127.0.0.1:%d/stream", port);
+    av_dict_set(&options, "reconnect", "1", 0);
+    av_dict_set(&options, "reconnect_delay_max", "1", 0);
+    av_dict_set(&options, "reconnect_max_retries", "2", 0);
+    av_dict_set(&options, "rw_timeout", "3000000", 0);
+    ret = avio_open2(&input, url, AVIO_FLAG_READ, NULL, &options);
+    av_dict_free(&options);
+    if (ret >= 0) {
+        while (total < (int)sizeof(received)) {
+            ret = avio_read(input, received + total, sizeof(received) - total);
+            if (ret <= 0)
+                break;
+            total += ret;
+        }
+        avio_closep(&input);
+    }
+
+    pthread_join(server_thread, NULL);
+    if (server.result < 0) {
+        fprintf(stderr, "Headerless EOF recovery fixture failed: %s\n",
+                av_err2str(server.result));
+        return server.result;
+    }
+    if (server.reconnects != 2) {
+        fprintf(stderr, "Expected 2 reconnect attempts, got %d\n", server.reconnects);
+        return AVERROR_INVALIDDATA;
+    }
+    if (total != 64 || memcmp(received, expected, 64)) {
+        fprintf(stderr, "Headerless EOF recovery read mismatch (total=%d, ret=%s)\n",
+                total, av_err2str(ret));
+        return AVERROR_INVALIDDATA;
+    }
+    return 0;
+}
+
+static int test_reconnect_exhausted_headerless_eof_returns_eio(void)
+{
+    HeaderlessEOFServer server = {
+        .listener = -1,
+        .unknown_length = 1,
+        .recover_after = 0,
+        .max_reconnects = 2,
+    };
+    AVDictionary *options = NULL;
+    AVIOContext *input = NULL;
+    pthread_t server_thread;
+    char url[128];
+    uint8_t buffer[32];
+    int port, ret;
+
+    server.listener = open_listener(&port);
+    if (server.listener < 0)
+        return server.listener;
+
+    ret = pthread_create(&server_thread, NULL, serve_headerless_eof, &server);
+    if (ret) {
+        closesocket(server.listener);
+        return AVERROR(ret);
+    }
+
+    snprintf(url, sizeof(url), "http://127.0.0.1:%d/stream", port);
+    av_dict_set(&options, "reconnect", "1", 0);
+    av_dict_set(&options, "reconnect_delay_max", "1", 0);
+    av_dict_set(&options, "reconnect_max_retries", "2", 0);
+    av_dict_set(&options, "rw_timeout", "3000000", 0);
+    ret = avio_open2(&input, url, AVIO_FLAG_READ, NULL, &options);
+    av_dict_free(&options);
+    if (ret >= 0) {
+        do {
+            ret = avio_read(input, buffer, sizeof(buffer));
+        } while (ret > 0);
+        avio_closep(&input);
+    }
+
+    pthread_join(server_thread, NULL);
+    if (server.result < 0) {
+        fprintf(stderr, "Headerless EOF exhaustion fixture failed: %s\n",
+                av_err2str(server.result));
+        return server.result;
+    }
+    if (server.reconnects != 2) {
+        fprintf(stderr, "Expected 2 exhausted reconnect attempts, got %d\n",
+                server.reconnects);
+        return AVERROR_INVALIDDATA;
+    }
+    if (ret != AVERROR(EIO)) {
+        fprintf(stderr, "Expected AVERROR(EIO) on exhausted headerless EOF, got %s\n",
+                av_err2str(ret));
+        return AVERROR_INVALIDDATA;
+    }
+    return 0;
+}
+
+static int test_reconnect_no_nested_network_error_retries(void)
+{
+    HeaderlessEOFServer server = {
+        .listener = -1,
+        .recover_after = 0,
+        .max_reconnects = 0,
+    };
+    AVDictionary *options = NULL;
+    AVIOContext *input = NULL;
+    pthread_t server_thread;
+    char url[128];
+    uint8_t buffer[32];
+    int port, ret;
+
+    ret = ff_network_wakeup_open(&server.wakeup);
+    if (ret < 0)
+        return ret;
+    server.listener = open_listener(&port);
+    if (server.listener < 0) {
+        ff_network_wakeup_close(&server.wakeup);
+        return server.listener;
+    }
+
+    ret = pthread_create(&server_thread, NULL, serve_headerless_eof, &server);
+    if (ret) {
+        closesocket(server.listener);
+        ff_network_wakeup_close(&server.wakeup);
+        return AVERROR(ret);
+    }
+
+    snprintf(url, sizeof(url), "http://127.0.0.1:%d/stream", port);
+    av_dict_set(&options, "reconnect", "1", 0);
+    av_dict_set(&options, "reconnect_on_network_error", "1", 0);
+    av_dict_set(&options, "reconnect_delay_max", "0", 0);
+    av_dict_set(&options, "reconnect_max_retries", "1", 0);
+    av_dict_set(&options, "rw_timeout", "3000000", 0);
+    ret = avio_open2(&input, url, AVIO_FLAG_READ, NULL, &options);
+    av_dict_free(&options);
+    if (ret >= 0) {
+        do {
+            ret = avio_read(input, buffer, sizeof(buffer));
+        } while (ret > 0);
+        avio_closep(&input);
+    }
+
+    ff_network_wakeup_signal(&server.wakeup);
+    pthread_join(server_thread, NULL);
+    ff_network_wakeup_close(&server.wakeup);
+
+    if (server.result < 0) {
+        fprintf(stderr, "No-nested-retries fixture failed: %s\n",
+                av_err2str(server.result));
+        return server.result;
+    }
+    if (server.reconnects != 1) {
+        fprintf(stderr, "Expected single reconnect attempt without nesting, got %d\n",
+                server.reconnects);
+        return AVERROR_INVALIDDATA;
+    }
+    if (ret != AVERROR(EIO)) {
+        fprintf(stderr, "Expected AVERROR(EIO) after single reconnect attempt, got %s\n",
+                av_err2str(ret));
+        return AVERROR_INVALIDDATA;
+    }
+    return 0;
+}
+
+typedef struct StreamedReconnect503Server {
+    int listener;
+    int reconnects;
+    int result;
+} StreamedReconnect503Server;
+
+static void *serve_streamed_503_accept_ranges(void *opaque)
+{
+    static const char initial_response[] =
+        "HTTP/1.1 200 OK\r\n"
+        "Content-Length: 64\r\n"
+        "Connection: close\r\n"
+        "\r\n"
+        "01234567";
+    static const char retryable_503_response[] =
+        "HTTP/1.1 503 Service Unavailable\r\n"
+        "Accept-Ranges: bytes\r\n"
+        "Content-Length: 0\r\n"
+        "Connection: close\r\n"
+        "\r\n";
+    static const char recovered_response[] =
+        "HTTP/1.1 200 OK\r\n"
+        "Content-Length: 16\r\n"
+        "Connection: close\r\n"
+        "\r\n"
+        "RECOVERED_STREAM";
+    StreamedReconnect503Server *server = opaque;
+    int result = 0;
+
+    for (int request_index = 0; request_index < 3; request_index++) {
+        char request[4096] = "";
+        int client = accept_client(server->listener);
+
+        if (client < 0) {
+            result = client;
+            break;
+        }
+
+        result = read_request(client, request, sizeof(request));
+        if (result >= 0 && request_index > 0) {
+            server->reconnects++;
+            if (av_stristr(request, "\r\nRange: bytes=8-") ||
+                (av_stristr(request, "\r\nRange:") &&
+                 !av_stristr(request, "\r\nRange: bytes=0-\r\n")))
+                result = AVERROR_INVALIDDATA;
+        }
+        if (result >= 0) {
+            const char *response = request_index == 0 ? initial_response
+                                 : request_index == 1 ? retryable_503_response
+                                 : recovered_response;
+            result = write_response(client, response);
+        }
+
+        closesocket(client);
+        if (result < 0)
+            break;
+    }
+
+    closesocket(server->listener);
+    server->result = result;
+    return NULL;
+}
+
+static int test_reconnect_streamed_503_accept_ranges_preserves_target(void)
+{
+    static const char expected[] = "01234567RECOVERED_STREAM";
+    StreamedReconnect503Server server = { .listener = -1 };
+    AVDictionary *options = NULL;
+    AVIOContext *input = NULL;
+    pthread_t server_thread;
+    char url[128];
+    uint8_t received[32] = { 0 };
+    int total = 0;
+    int port, ret;
+
+    server.listener = open_listener(&port);
+    if (server.listener < 0)
+        return server.listener;
+
+    ret = pthread_create(&server_thread, NULL,
+                         serve_streamed_503_accept_ranges, &server);
+    if (ret) {
+        closesocket(server.listener);
+        return AVERROR(ret);
+    }
+
+    snprintf(url, sizeof(url), "http://127.0.0.1:%d/stream", port);
+    av_dict_set(&options, "reconnect", "1", 0);
+    av_dict_set(&options, "reconnect_streamed", "1", 0);
+    av_dict_set(&options, "reconnect_on_http_error", "503", 0);
+    av_dict_set(&options, "reconnect_delay_max", "1", 0);
+    av_dict_set(&options, "reconnect_max_retries", "2", 0);
+    av_dict_set(&options, "rw_timeout", "3000000", 0);
+    ret = avio_open2(&input, url, AVIO_FLAG_READ, NULL, &options);
+    av_dict_free(&options);
+    if (ret >= 0) {
+        if (input->seekable) {
+            fprintf(stderr, "Expected streamed input (seekable=0), got %d\n",
+                    input->seekable);
+            ret = AVERROR_INVALIDDATA;
+        } else {
+            while (total < (int)sizeof(received)) {
+                ret = avio_read(input, received + total,
+                                sizeof(received) - total);
+                if (ret <= 0)
+                    break;
+                total += ret;
+            }
+        }
+        avio_closep(&input);
+    }
+
+    pthread_join(server_thread, NULL);
+    if (server.result < 0) {
+        fprintf(stderr, "Streamed 503 Accept-Ranges fixture failed: %s\n",
+                av_err2str(server.result));
+        return server.result;
+    }
+    if (server.reconnects != 2) {
+        fprintf(stderr, "Expected 2 streamed reconnect attempts, got %d\n",
+                server.reconnects);
+        return AVERROR_INVALIDDATA;
+    }
+    if (ret != AVERROR_EOF || total != (int)strlen(expected) ||
+        memcmp(received, expected, strlen(expected))) {
+        fprintf(stderr, "Streamed 503 recovery mismatch (total=%d, ret=%s)\n",
+                total, av_err2str(ret));
+        return AVERROR_INVALIDDATA;
+    }
+    return 0;
+}
+
+typedef struct InvalidContentRangeServer {
+    int listener;
+    int reconnects;
+    int result;
+    FFNetWakeup wakeup;
+} InvalidContentRangeServer;
+
+static void *serve_invalid_content_range(void *opaque)
+{
+    static const char initial_response[] =
+        "HTTP/1.1 200 OK\r\n"
+        "Content-Length: 64\r\n"
+        "Accept-Ranges: bytes\r\n"
+        "Connection: close\r\n"
+        "\r\n"
+        "01234567";
+    static const char invalid_range_response[] =
+        "HTTP/1.1 206 Partial Content\r\n"
+        "Content-Range: bytes 10-5/64\r\n"
+        "Content-Length: 56\r\n"
+        "Connection: close\r\n"
+        "\r\n";
+    InvalidContentRangeServer *server = opaque;
+    char request[4096] = "";
+    int client = accept_client(server->listener);
+    int result = 0;
+
+    if (client < 0) {
+        result = client;
+        goto out;
+    }
+
+    result = read_request(client, request, sizeof(request));
+    if (result >= 0)
+        result = write_response(client, initial_response);
+    closesocket(client);
+    if (result < 0)
+        goto out;
+
+    for (;;) {
+        int wait_ret;
+
+        do {
+            wait_ret = ff_network_wait_fd_wakeup(server->listener, 0,
+                                                 IO_TIMEOUT_US / 1000,
+                                                 &server->wakeup);
+        } while (wait_ret == AVERROR(EINTR));
+        if (wait_ret == AVERROR_EXIT)
+            break;
+        if (wait_ret < 0) {
+            result = wait_ret;
+            break;
+        }
+
+        client = accept(server->listener, NULL, NULL);
+        if (client < 0) {
+            result = ff_neterrno();
+            break;
+        }
+        if (ff_socket_nonblock(client, 1) < 0) {
+            closesocket(client);
+            result = AVERROR(EIO);
+            break;
+        }
+
+        server->reconnects++;
+        memset(request, 0, sizeof(request));
+        result = read_request(client, request, sizeof(request));
+        if (result >= 0 && !av_stristr(request, "\r\nRange: bytes=8-"))
+            result = AVERROR_INVALIDDATA;
+        if (result >= 0)
+            result = write_response(client, invalid_range_response);
+        closesocket(client);
+        if (result < 0)
+            break;
+    }
+
+out:
+    closesocket(server->listener);
+    server->result = result;
+    return NULL;
+}
+
+static int test_reconnect_invalid_content_range_stops_immediately(void)
+{
+    InvalidContentRangeServer server = { .listener = -1 };
+    AVDictionary *options = NULL;
+    AVIOContext *input = NULL;
+    pthread_t server_thread;
+    char url[128];
+    uint8_t buffer[32];
+    int port, ret;
+
+    ret = ff_network_wakeup_open(&server.wakeup);
+    if (ret < 0)
+        return ret;
+    server.listener = open_listener(&port);
+    if (server.listener < 0) {
+        ff_network_wakeup_close(&server.wakeup);
+        return server.listener;
+    }
+
+    ret = pthread_create(&server_thread, NULL,
+                         serve_invalid_content_range, &server);
+    if (ret) {
+        closesocket(server.listener);
+        ff_network_wakeup_close(&server.wakeup);
+        return AVERROR(ret);
+    }
+
+    snprintf(url, sizeof(url), "http://127.0.0.1:%d/stream", port);
+    av_dict_set(&options, "reconnect", "1", 0);
+    av_dict_set(&options, "reconnect_on_network_error", "1", 0);
+    av_dict_set(&options, "reconnect_delay_max", "1", 0);
+    av_dict_set(&options, "reconnect_max_retries", "2", 0);
+    av_dict_set(&options, "rw_timeout", "3000000", 0);
+    ret = avio_open2(&input, url, AVIO_FLAG_READ, NULL, &options);
+    av_dict_free(&options);
+    if (ret >= 0) {
+        do {
+            ret = avio_read(input, buffer, sizeof(buffer));
+        } while (ret > 0);
+        avio_closep(&input);
+    }
+
+    ff_network_wakeup_signal(&server.wakeup);
+    pthread_join(server_thread, NULL);
+    ff_network_wakeup_close(&server.wakeup);
+
+    if (server.result < 0) {
+        fprintf(stderr, "Invalid Content-Range fixture failed: %s\n",
+                av_err2str(server.result));
+        return server.result;
+    }
+    if (server.reconnects != 1) {
+        fprintf(stderr, "Expected single reopen on invalid Content-Range, got %d\n",
+                server.reconnects);
+        return AVERROR_INVALIDDATA;
+    }
+    if (ret != AVERROR_INVALIDDATA) {
+        fprintf(stderr, "Expected AVERROR_INVALIDDATA on invalid Content-Range, got %s\n",
+                av_err2str(ret));
+        return AVERROR_INVALIDDATA;
+    }
+    return 0;
+}
+
 int main(void)
 {
     int ret;
@@ -829,7 +1402,12 @@ int main(void)
         (ret = test_redirect_seek_does_not_reuse_cdn_socket()) < 0 ||
         (ret = test_reconnect_delay_total_max_not_exceeded()) < 0 ||
         (ret = test_interrupt_does_not_retry()) < 0 ||
-        (ret = test_hard_seek_rollback_restores_location_and_exports_http_code()) < 0) {
+        (ret = test_hard_seek_rollback_restores_location_and_exports_http_code()) < 0 ||
+        (ret = test_reconnect_recovers_headerless_eof()) < 0 ||
+        (ret = test_reconnect_exhausted_headerless_eof_returns_eio()) < 0 ||
+        (ret = test_reconnect_no_nested_network_error_retries()) < 0 ||
+        (ret = test_reconnect_streamed_503_accept_ranges_preserves_target()) < 0 ||
+        (ret = test_reconnect_invalid_content_range_stops_immediately()) < 0) {
         ff_network_close();
         return 1;
     }

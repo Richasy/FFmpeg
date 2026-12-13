@@ -17,6 +17,10 @@ fate-avpacket: libavcodec/tests/avpacket$(EXESUF)
 fate-avpacket: CMD = run libavcodec/tests/avpacket$(EXESUF)
 fate-avpacket: CMP = null
 
+FATE_LIBAVCODEC-yes += fate-packet-side-data-handle
+fate-packet-side-data-handle: libavcodec/tests/packet_side_data_handle$(EXESUF)
+fate-packet-side-data-handle: CMD = run libavcodec/tests/packet_side_data_handle$(EXESUF)
+
 FATE_LIBAVCODEC-yes += fate-bitstream-be
 fate-bitstream-be: libavcodec/tests/bitstream_be$(EXESUF)
 fate-bitstream-be: CMD = run libavcodec/tests/bitstream_be$(EXESUF)
@@ -31,6 +35,11 @@ FATE_LIBAVCODEC-$(CONFIG_CABAC) += fate-cabac
 fate-cabac: libavcodec/tests/cabac$(EXESUF)
 fate-cabac: CMD = run libavcodec/tests/cabac$(EXESUF)
 fate-cabac: CMP = null
+
+FATE_LIBAVCODEC-$(CONFIG_CAVS_DECODER) += fate-cavsdsp
+fate-cavsdsp: libavcodec/tests/cavsdsp$(EXESUF)
+fate-cavsdsp: CMD = run libavcodec/tests/cavsdsp$(EXESUF)
+fate-cavsdsp: CMP = null
 
 FATE_LIBAVCODEC-$(CONFIG_CELP_MATH) += fate-celp_math
 fate-celp_math: libavcodec/tests/celp_math$(EXESUF)
@@ -47,10 +56,19 @@ fate-golomb: libavcodec/tests/golomb$(EXESUF)
 fate-golomb: CMD = run libavcodec/tests/golomb$(EXESUF)
 fate-golomb: CMP = null
 
+FATE_LIBAVCODEC-yes += fate-dts-gen
+fate-dts-gen: libavcodec/tests/dts_gen$(EXESUF)
+fate-dts-gen: CMD = run libavcodec/tests/dts_gen$(EXESUF)
+fate-dts-gen: CMP = null
+
 FATE_LIBAVCODEC-$(CONFIG_DXV_ENCODER) += fate-hashtable
 fate-hashtable: libavcodec/tests/hashtable$(EXESUF)
 fate-hashtable: CMD = run libavcodec/tests/hashtable$(EXESUF)
 fate-hashtable: CMP = null
+
+FATE_LIBAVCODEC-$(CONFIG_ENCODERS) += fate-hw-base-encode
+fate-hw-base-encode: libavcodec/tests/hw_base_encode$(EXESUF)
+fate-hw-base-encode: CMD = run libavcodec/tests/hw_base_encode$(EXESUF)
 
 FATE_LIBAVCODEC-$(CONFIG_IDCTDSP) += fate-idct8x8-0 fate-idct8x8-1 fate-idct8x8-2 fate-idct248
 
@@ -104,7 +122,7 @@ fate-mathops: libavcodec/tests/mathops$(EXESUF)
 fate-mathops: CMD = run libavcodec/tests/mathops$(EXESUF)
 fate-mathops: CMP = null
 
-FATE_LIBAVCODEC-$(CONFIG_JPEG2000_ENCODER) += fate-j2k-dwt
+FATE_LIBAVCODEC-yes += fate-j2k-dwt
 fate-j2k-dwt: libavcodec/tests/jpeg2000dwt$(EXESUF)
 fate-j2k-dwt: CMD = run libavcodec/tests/jpeg2000dwt$(EXESUF)
 
@@ -129,6 +147,10 @@ $(FATE_SAMPLES_ENC_RECON-yes): tools/enc_recon_frame_test$(EXESUF)
 $(FATE_SAMPLES_ENC_RECON-yes): CMP = null
 FATE_EXTERN-yes += $(FATE_SAMPLES_ENC_RECON-yes)
 fate-enc-recon: $(FATE_SAMPLES_ENC_RECON-yes)
+
+FATE_LIBAVCODEC-$(CONFIG_QPFILE) += fate-qpfile-parser
+fate-qpfile-parser: libavcodec/tests/qpfile_parser$(EXESUF)
+fate-qpfile-parser: CMD = run libavcodec/tests/qpfile_parser$(EXESUF)
 
 FATE-$(CONFIG_AVCODEC) += $(FATE_LIBAVCODEC-yes)
 fate-libavcodec: $(FATE_LIBAVCODEC-yes)
