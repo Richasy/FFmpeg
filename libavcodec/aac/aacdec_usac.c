@@ -568,7 +568,7 @@ int ff_aac_usac_config_decode(AACDecContext *ac, AVCodecContext *avctx,
     int nb_elements = 0;
     uint8_t layout_map[MAX_ELEM_ID*4][3] = { 0 };
 
-    if (!ac)
+    if (!ac || ac->is_fixed)
         return AVERROR_PATCHWELCOME;
 
     for (int i = 0; i < usac->nb_elems; i++)
@@ -623,6 +623,7 @@ int ff_aac_usac_config_decode(AACDecContext *ac, AVCodecContext *avctx,
 
     m4ac->sampling_index = ff_aac_sample_rate_idx(m4ac->sample_rate);
     m4ac->sbr = sbr_ratio > 0;
+    m4ac->ps = 0;
     m4ac->chan_config = 0;
 
     channel_config_idx = get_bits(gb, 5); /* channelConfigurationIndex */
@@ -1551,6 +1552,7 @@ static void spectrum_decode(AACDecContext *ac, AACUSACConfig *usac,
             complex_stereo_downmix_cur(ac, cpe, us->dmix_re);
             complex_stereo_downmix_prev(ac, cpe, us->prev_dmix_re);
 
+            memset(us->dmix_im, 0, sizeof(us->dmix_im));
             filt = complex_stereo_get_filter(cpe, 0);
             complex_stereo_interpolate_imag(us->dmix_im, us->dmix_re, filt,
                                             usac->core_frame_len, 1, 1);
@@ -2008,6 +2010,18 @@ static int parse_ext_ele(AACDecContext *ac, AACUsacElemConfig *e,
         pl_frag_end = get_bits1(gb); /* usacExtElementStop */
     }
 
+    if (get_bits_left(gb) < 8LL * len) {
+        av_log(ac->avctx, AV_LOG_ERROR,
+               "Extension payload of %"PRIu32" bytes is not in the frame\n", len);
+        return AVERROR_INVALIDDATA;
+    }
+
+    if (!(pl_frag_start && pl_frag_end) &&
+        e->ext.type != ID_EXT_ELE_AUDIOPREROLL) {
+        skip_bits_long(gb, 8 * len);
+        return 0;
+    }
+
     if (pl_frag_start)
         e->ext.pl_data_offset = 0;
 
@@ -2103,11 +2117,6 @@ int ff_aac_usac_decode_frame(AVCodecContext *avctx, AACDecContext *ac,
         ratio_mult = 1;
         ratio_dec = 1;
     }
-
-    ret = ff_aac_output_configure(ac, ac->oc[1].layout_map, ac->oc[1].layout_map_tags,
-                                  ac->oc[1].status, 0);
-    if (ret < 0)
-        return ret;
 
     ac->avctx->profile = AV_PROFILE_AAC_USAC;
 

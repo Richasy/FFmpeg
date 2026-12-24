@@ -729,22 +729,27 @@ int av_seek_frame(AVFormatContext *s, int stream_index,
         int64_t min_ts = INT64_MIN, max_ts = INT64_MAX;
         if ((flags & AVSEEK_FLAG_BACKWARD))
             max_ts = timestamp;
+        else if (((flags | s->seek_flags) & AVSEEK_FLAG_PREROLL) &&
+                 !(flags & (AVSEEK_FLAG_BYTE | AVSEEK_FLAG_FRAME)))
+            min_ts = preroll_target(s, stream_index, INT64_MIN, timestamp);
         else
             min_ts = timestamp;
         return avformat_seek_file(s, stream_index, min_ts, timestamp, max_ts,
                                   flags & ~AVSEEK_FLAG_BACKWARD);
     }
 
+    // Keep what avformat_seek_file() set when the seek comes from it.
+    if (!si->seek_has_preroll_flag) {
+        si->seek_ts = timestamp;
+        si->seek_time_base = stream_index < 0 ? AV_TIME_BASE_Q :
+                             s->streams[stream_index]->time_base;
+    }
     flags &= ~AVSEEK_FLAG_PREROLL;
     if (preroll_flag && !(flags & (AVSEEK_FLAG_BYTE | AVSEEK_FLAG_FRAME))) {
         target = preroll_target(s, stream_index, INT64_MIN, timestamp);
-        // Keep what avformat_seek_file() set when the seek comes from it.
         if (!si->seek_has_preroll_flag) {
             si->seek_has_preroll_flag = 1;
-            si->seek_ts        = timestamp;
-            si->seek_min_ts    = INT64_MIN;
-            si->seek_time_base = stream_index < 0 ? AV_TIME_BASE_Q :
-                                 s->streams[stream_index]->time_base;
+            si->seek_min_ts = INT64_MIN;
         }
     }
     ret = seek_frame_internal(s, stream_index, target, flags);
@@ -776,7 +781,7 @@ static int seek_file(AVFormatContext *s, int stream_index, int64_t min_ts,
     if (ffifmt(s->iformat)->read_seek2) {
         ff_read_frame_flush(s);
 
-        if (stream_index == -1 && s->nb_streams == 1) {
+        if (stream_index == -1 && s->nb_streams == 1 && !(flags & AVSEEK_FLAG_BYTE)) {
             ff_rescale_interval(AV_TIME_BASE_Q, s->streams[0]->time_base,
                                 &min_ts, &ts, &max_ts);
             stream_index = 0;
@@ -862,6 +867,7 @@ void ff_read_frame_flush_stream(AVFormatContext *s, AVStream *st)
         av_parser_close(sti->parser);
         sti->parser = NULL;
     }
+    av_packet_unref(sti->parse_pkt);
     sti->last_IP_pts = AV_NOPTS_VALUE;
     sti->last_dts_for_order_check = AV_NOPTS_VALUE;
     if (sti->first_dts == AV_NOPTS_VALUE)
@@ -892,6 +898,8 @@ void ff_read_frame_flush(AVFormatContext *s)
 int avformat_flush(AVFormatContext *s)
 {
     ff_read_frame_flush(s);
+    if (s->iformat && (ffifmt(s->iformat)->flags_internal & FF_INFMT_FLAG_READ_FLUSH))
+        return ffifmt(s->iformat)->read_flush(s);
     return 0;
 }
 
