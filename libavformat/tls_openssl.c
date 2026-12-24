@@ -515,15 +515,22 @@ static int print_ssl_error(URLContext *h, int ret)
 static int tls_close(URLContext *h)
 {
     TLSContext *c = h->priv_data;
+    TLSShared *s = &c->tls_shared;
+    URLContext *uc = s->is_dtls ? s->udp : s->tcp;
     if (c->ssl) {
-        if (c->do_shutdown)
+        if (c->do_shutdown) {
+            if (uc) {
+                uc->flags &= ~AVIO_FLAG_NONBLOCK;
+                uc->flags |= h->flags & AVIO_FLAG_NONBLOCK;
+            }
             SSL_shutdown(c->ssl);
+        }
         SSL_free(c->ssl);
     }
     if (c->ctx)
         SSL_CTX_free(c->ctx);
-    if (!c->tls_shared.external_sock)
-        ffurl_closep(c->tls_shared.is_dtls ? &c->tls_shared.udp : &c->tls_shared.tcp);
+    if (!s->external_sock)
+        ffurl_closep(s->is_dtls ? &s->udp : &s->tcp);
     if (c->url_bio_method)
         BIO_meth_free(c->url_bio_method);
     return 0;
@@ -928,7 +935,8 @@ static int tls_open(URLContext *h, const char *uri, int flags, AVDictionary **op
             ok = X509_VERIFY_PARAM_set1_ip(SSL_get0_param(c->ssl), addr,
                                            ai->ai_family == AF_INET6 ? 16 : 4);
         } else {
-            ok = SSL_set1_host(c->ssl, s->host);
+            ok = X509_VERIFY_PARAM_set1_host(SSL_get0_param(c->ssl), s->host,
+                                             strlen(s->host));
         }
         if (ai)
             freeaddrinfo(ai);

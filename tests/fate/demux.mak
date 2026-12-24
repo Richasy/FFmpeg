@@ -10,6 +10,9 @@ fate-adts-id3v2-two-tags-demux: CMD = framecrc -i $(TARGET_SAMPLES)/aac/id3v2_tw
 FATE_FFPROBE_DEMUX-$(call DEMDEC, AAC, AAC) += fate-adts-noparse-demux
 fate-adts-noparse-demux: CMD = ffprobe_demux $(TARGET_SAMPLES)/aac/id3v1.aac -f aac -fflags +noparse
 
+FATE_SAMPLES_DEMUX-$(call FRAMECRC, ASF) += fate-asf-audio-end
+fate-asf-audio-end: CMD = framecrc -i $(TARGET_SAMPLES)/wmapro/silent_packet.wma -c copy
+
 FATE_SAMPLES_DEMUX-$(call FRAMECRC, AA,, SIPR_PARSER) += fate-aa-demux
 fate-aa-demux: CMD = framecrc -i $(TARGET_SAMPLES)/aa/bush.aa -c:a copy
 
@@ -43,6 +46,11 @@ fate-cine-demux: CMD = crc -i $(TARGET_SAMPLES)/cine/bayer_gbrg8.cine -c copy
 
 FATE_SAMPLES_DEMUX-$(call FRAMECRC, DAUD) += fate-d-cinema-demux
 fate-d-cinema-demux: CMD = framecrc -i $(TARGET_SAMPLES)/d-cinema/THX_Science_FLT_1920-partial.302 -c:a copy
+
+# All three DRA+ frames in the sample contain a sync word inside the auxiliary payload.
+FATE_FFPROBE_DEMUX-$(call DEMDEC, DRA) += fate-dra-plus-demux
+fate-dra-plus-demux: CMD = probe -of compact -show_data_hash sha256 \
+    -show_entries packet=size,data_hash $(TARGET_SAMPLES)/dra/cdr-02bf.dra
 
 FATE_SAMPLES_DEMUX-$(call FRAMECRC, EA, VP6) += fate-d-eavp6-demux
 fate-d-eavp6-demux: CMD = framecrc -i $(TARGET_SAMPLES)/ea-vp6/SmallRing.vp6 -map 0 -c:v copy
@@ -93,6 +101,11 @@ fate-mlv-demux: CMD = crc -i $(TARGET_SAMPLES)/mlv/M19-0333-cut.MLV -c copy
 
 FATE_SAMPLES_DEMUX-$(call FRAMECRC, MOV) += fate-mov-mp3-demux
 fate-mov-mp3-demux: CMD = framecrc -i $(TARGET_SAMPLES)/mpegaudio/packed_maindata.mp3.mp4 -c copy
+
+FATE_FFPROBE_DEMUX-$(call PARSERDEM, AC4, MPEGTS) += fate-ts-ac4-demux
+fate-ts-ac4-demux: CMD = run ffprobe$(PROGSSUF)$(EXESUF) -v error -bitexact \
+    -select_streams a:0 -show_entries stream=sample_rate:packet=pts,dts,pos,duration,size,flags,data_hash:packet_side_data= \
+    -show_data_hash CRC32 -of compact $(TARGET_SAMPLES)/ac4/sync-frames.ts
 
 FATE_FFPROBE_DEMUX-$(call PARSERDEMDEC, OPUS, MPEGTS, OPUS) += fate-ts-opus-demux
 fate-ts-opus-demux: CMD = ffprobe_demux $(TARGET_SAMPLES)/opus/test-8-7.1.opus-small.ts

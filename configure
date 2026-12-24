@@ -2714,13 +2714,16 @@ CONFIG_EXTRA="
     cbs_av1
     cbs_av1_lavf
     cbs_h264
+    cbs_h264_lavf
     cbs_h265
+    cbs_h265_lavf
     cbs_h266
     cbs_jpeg
     cbs_lcevc
     cbs_mpeg2
     cbs_vp8
     cbs_vp9
+    cbs_vp9_lavf
     celp_math
     d3d12_intra_refresh
     d3d12_motion_estimator
@@ -3145,6 +3148,7 @@ dds_decoder_select="texturedsp"
 dirac_decoder_select="dirac_parse dwt golomb mpegvideoencdsp qpeldsp videodsp"
 dnxhd_decoder_select="blockdsp idctdsp"
 dnxhd_encoder_select="blockdsp fdctdsp idctdsp mpegvideoenc pixblockdsp videodsp"
+dss_mixed_decoder_select="ds2_decoder g723_1_decoder dss_sp_decoder"
 dvvideo_decoder_select="dvprofile idctdsp"
 dvvideo_encoder_select="dvprofile fdctdsp me_cmp pixblockdsp"
 dxa_decoder_deps="zlib"
@@ -3591,6 +3595,7 @@ gfxcapture_filter_extralibs="-lstdc++"
 scale_d3d11_filter_deps="d3d11va"
 scale_d3d12_filter_deps="d3d12va ID3D12VideoProcessor"
 deinterlace_d3d12_filter_deps="d3d12va ID3D12VideoProcessor"
+pad_d3d12_filter_deps="d3d12va ID3D12VideoProcessor"
 mestimate_d3d12_filter_deps="d3d12va ID3D12VideoMotionEstimator d3d12_motion_estimator"
 dnn_onnx_d3d12_deps="libonnxruntime d3d12va"
 
@@ -3735,6 +3740,7 @@ aac_parser_select="adts_header mpeg4audio"
 ahx_parser_deps="lgpl_gpl"
 apv_parser_select="cbs_apv"
 av1_parser_select="cbs_av1"
+dra_parser_select="aacsbr"
 evc_parser_select="evcparse"
 ffv1_parser_select="rangecoder"
 ftr_parser_select="adts_header mpeg4audio"
@@ -3929,6 +3935,8 @@ dash_muxer_select="mp4_muxer"
 dash_demuxer_deps="libxml2"
 daud_muxer_select="pcm_rechunk_bsf"
 dirac_demuxer_select="dirac_parser"
+dra_demuxer_select="dra_parser"
+ds2_demuxer_select="dss_demuxer"
 dts_demuxer_select="dca_parser"
 dtshd_demuxer_select="dca_parser"
 dv_demuxer_select="dvprofile"
@@ -3969,7 +3977,7 @@ mlp_demuxer_select="mlp_parser"
 mmf_muxer_select="riffenc"
 mov_demuxer_select="iso_media riffdec"
 mov_demuxer_suggest="iamfdec zlib"
-mov_muxer_select="cbs_apv_lavf cbs_av1_lavf dvprofile iso_media iso_writer riffenc rtpenc_chain vp9_superframe_bsf aac_adtstoasc_bsf ac3_parser"
+mov_muxer_select="cbs_apv_lavf cbs_av1_lavf cbs_h264_lavf cbs_h265_lavf cbs_vp9_lavf dvprofile iso_media iso_writer riffenc rtpenc_chain vp9_superframe_bsf aac_adtstoasc_bsf ac3_parser"
 mov_muxer_suggest="iamfenc"
 mp3_demuxer_select="mpegaudio_parser"
 mp3_muxer_select="mpegaudioheader"
@@ -3987,6 +3995,7 @@ obu_demuxer_select="av1_frame_merge_bsf av1_parser"
 obu_muxer_select="av1_metadata_bsf"
 oga_muxer_select="ogg_muxer"
 ogg_demuxer_select="dirac_parse"
+ogg_demuxer_suggest="flac_parser"
 ogv_muxer_select="ogg_muxer"
 opus_muxer_select="ogg_muxer"
 psp_muxer_select="mov_muxer"
@@ -4236,8 +4245,8 @@ nnedi_filter_deps="gpl"
 ocr_filter_deps="libtesseract"
 ocv_filter_deps="libopencv"
 openclsrc_filter_deps="opencl"
-qrencode_filter_deps="libqrencode"
-qrencodesrc_filter_deps="libqrencode"
+qrencode_filter_deps="libqrencode swscale"
+qrencodesrc_filter_deps="libqrencode swscale"
 quirc_filter_deps="libquirc"
 ocio_filter_deps="libopencolorio"
 libopencolorio_filter_deps="libopencolorio"
@@ -7455,7 +7464,7 @@ enabled libvo_amrwbenc    && { check_pkg_config libvo_amrwbenc vo-amrwbenc vo-am
 enabled libvorbis         && require_pkg_config libvorbis vorbis vorbis/codec.h vorbis_info_init &&
                              require_pkg_config libvorbisenc vorbisenc vorbis/vorbisenc.h vorbis_encode_init
 
-enabled whisper           && require_pkg_config whisper "whisper >= 1.7.5" whisper.h whisper_init_from_file_with_params
+enabled whisper           && require_pkg_config whisper "whisper >= 1.7.6" whisper.h whisper_init_from_file_with_params
 
 enabled libvpx            && {
     enabled libvpx_vp8_decoder && {
@@ -8204,6 +8213,11 @@ fi
 enable frame_thread_encoder
 
 enabled asm || { arch=c; disable $ARCH_LIST $ARCH_EXT_LIST; }
+
+# Resolving library dependencies may disable more libraries. Disable their
+# components too before checking the remaining dependencies.
+check_deps $LIBRARY_LIST
+map 'disable_components $v' $LIBRARY_LIST
 
 check_deps $CONFIG_LIST       \
            $CONFIG_EXTRA      \

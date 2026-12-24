@@ -27,6 +27,7 @@
 #include <ggml-backend.h>
 
 #include "libavutil/avutil.h"
+#include "libavutil/bprint.h"
 #include "libavutil/opt.h"
 #include "libavutil/channel_layout.h"
 #include "libavutil/samplefmt.h"
@@ -34,7 +35,6 @@
 #include "libavfilter/audio.h"
 #include "libavutil/mem.h"
 #include "libavutil/avstring.h"
-#include "libavutil/bprint.h"
 #include "libavutil/internal.h"
 #include "libavformat/avio.h"
 #include "libavutil/thread.h"
@@ -50,8 +50,8 @@ typedef struct WhisperContext {
     char *language_str;
     char *locked_language;
     bool lock_language;
-    bool translate;
-    bool use_gpu;
+    int translate;
+    int use_gpu;
     int gpu_device;
     char *backend_path;
     int n_processors;
@@ -385,6 +385,32 @@ static void lock_detected_language(AVFilterContext *ctx, const char *segments_js
     av_log(ctx, AV_LOG_INFO, "Locked auto-detected language: %s\n", detected);
 }
 
+static void append_whisper_segments_metadata(AVFrame *frame, const char *segments_json)
+{
+    if (!frame || !segments_json || !strcmp(segments_json, "[]"))
+        return;
+
+    AVDictionaryEntry *existing = av_dict_get(frame->metadata, "lavfi.whisper.segments", NULL, 0);
+    if (!existing || !existing->value || !strcmp(existing->value, "[]")) {
+        av_dict_set(&frame->metadata, "lavfi.whisper.segments", segments_json, 0);
+        return;
+    }
+
+    size_t existing_len = strlen(existing->value);
+    size_t added_len = strlen(segments_json);
+    if (existing_len >= 2 && existing->value[existing_len - 1] == ']' &&
+        added_len >= 2 && segments_json[0] == '[') {
+        char *merged = av_asprintf("%.*s,%s", (int)(existing_len - 1), existing->value,
+                                   segments_json + 1);
+        if (merged) {
+            av_dict_set(&frame->metadata, "lavfi.whisper.segments", merged, AV_DICT_DONT_STRDUP_VAL);
+            return;
+        }
+    }
+
+    av_dict_set(&frame->metadata, "lavfi.whisper.segments", segments_json, 0);
+}
+
 #if WHISPER_HAS_THREADS
 static void *whisper_infer_thread(void *arg)
 {
@@ -667,11 +693,8 @@ static void collect_result_locked(WhisperContext *wctx, AVFrame *frame)
     if (!wctx->infer_done)
         return;
 
-    if (wctx->infer_result_text && frame) {
-        AVDictionary **metadata = &frame->metadata;
-        if (metadata)
-            av_dict_set(metadata, "lavfi.whisper.segments", wctx->infer_result_text, 0);
-    }
+    if (wctx->infer_result_text && frame)
+        append_whisper_segments_metadata(frame, wctx->infer_result_text);
 
     av_freep(&wctx->infer_result_text);
     wctx->infer_done = 0;
@@ -1128,7 +1151,7 @@ static void run_transcription(AVFilterContext *ctx, AVFrame *frame, int samples)
     if (whisper_full_parallel(wctx->ctx_wsp, params, wctx->audio_buffer, samples,
                               transcription_processors(wctx, samples)) != 0) {
         av_log(ctx, AV_LOG_ERROR, "Failed to process audio with whisper.cpp\n");
-        return;
+        goto drop_samples;
     }
 
     const int lang_id = whisper_full_lang_id(wctx->ctx_wsp);
@@ -1154,10 +1177,7 @@ static void run_transcription(AVFilterContext *ctx, AVFrame *frame, int samples)
         if (av_isspace(text[0]))
             text++;
         char *text_cleaned = av_strireplace(text, "[BLANK_AUDIO]", "");
-        if (!text_cleaned)
-            continue;
-
-        if (av_strnlen(text_cleaned, 1) == 0) {
+        if (!text_cleaned || av_strnlen(text_cleaned, 1) == 0) {
             av_freep(&text_cleaned);
             continue;
         }
@@ -1211,14 +1231,14 @@ static void run_transcription(AVFilterContext *ctx, AVFrame *frame, int samples)
     if (av_bprint_is_complete(&segments_bp)) {
         lock_detected_language(ctx, segments_bp.str);
 
-        AVDictionary **metadata = &frame->metadata;
-        if (metadata && emitted_segments > 0 && strcmp(segments_bp.str, "[]") != 0)
-            av_dict_set(metadata, "lavfi.whisper.segments", segments_bp.str, 0);
+        if (emitted_segments > 0)
+            append_whisper_segments_metadata(frame, segments_bp.str);
     } else {
         av_log(ctx, AV_LOG_ERROR, "Failed to allocate whisper segments JSON\n");
     }
     av_bprint_finalize(&segments_bp, NULL);
 
+drop_samples:
     if (wctx->audio_buffer_fill_size > samples) {
         memmove(wctx->audio_buffer, wctx->audio_buffer + samples,
                 (wctx->audio_buffer_fill_size - samples) * sizeof(*wctx->audio_buffer));
@@ -1234,45 +1254,150 @@ static int filter_frame(AVFilterLink *inlink, AVFrame *frame)
     WhisperContext *wctx = ctx->priv;
     AVFilterLink *outlink = ctx->outputs[0];
 
-    const int samples = frame->nb_samples;
     const float *input_data = (const float *) frame->data[0];
+    int samples, frame_offset = 0;
+
+    do {
+        int max_samples = wctx->audio_buffer_queue_size;
 
 #if WHISPER_HAS_THREADS
-    ff_mutex_lock(&wctx->infer_mutex);
+        ff_mutex_lock(&wctx->infer_mutex);
 
-    /* Harvest previous inference result */
-    collect_result_locked(wctx, frame);
+        /* Harvest previous inference result */
+        collect_result_locked(wctx, frame);
 
-    /* If buffer would overflow, try to submit or drop oldest samples */
-    if (wctx->audio_buffer_fill_size + samples > wctx->audio_buffer_queue_size) {
-        if (!wctx->infer_pending) {
-            int64_t fs = populate_vad_segments_locked(ctx, wctx->audio_buffer_fill_size);
-            submit_inference_locked(ctx, wctx->audio_buffer_fill_size, fs);
-        } else {
-            /* Inference still running — wait for it to complete, then submit
-             * current buffer.  Blocking here is fine: the caller is either in
-             * sync mode or a background lookahead thread, so stalling does not
-             * affect real-time playback. */
-            while (wctx->infer_pending)
-                ff_cond_wait(&wctx->infer_cond, &wctx->infer_mutex);
-            collect_result_locked(wctx, frame);
-            int64_t fs = populate_vad_segments_locked(ctx, wctx->audio_buffer_fill_size);
-            submit_inference_locked(ctx, wctx->audio_buffer_fill_size, fs);
+        if (frame->nb_samples > max_samples && wctx->audio_buffer_fill_size < max_samples)
+            max_samples -= wctx->audio_buffer_fill_size;
+        samples = FFMIN(frame->nb_samples - frame_offset, max_samples);
+
+        /* If buffer would overflow, try to submit or wait for in-flight inference */
+        if (wctx->audio_buffer_fill_size + samples > wctx->audio_buffer_queue_size) {
+            if (!wctx->infer_pending) {
+                int64_t fs = populate_vad_segments_locked(ctx, wctx->audio_buffer_fill_size);
+                submit_inference_locked(ctx, wctx->audio_buffer_fill_size, fs);
+            } else {
+                /* Inference still running — wait for it to complete, then submit
+                 * current buffer.  Blocking here is fine: the caller is either in
+                 * sync mode or a background lookahead thread, so stalling does not
+                 * affect real-time playback. */
+                while (wctx->infer_pending)
+                    ff_cond_wait(&wctx->infer_cond, &wctx->infer_mutex);
+                collect_result_locked(wctx, frame);
+                int64_t fs = populate_vad_segments_locked(ctx, wctx->audio_buffer_fill_size);
+                submit_inference_locked(ctx, wctx->audio_buffer_fill_size, fs);
+            }
         }
-    }
 
-    /* Record start timestamp if buffer was empty */
-    if (!wctx->audio_buffer_fill_size)
-        wctx->audio_buffer_start_ms = av_rescale_q(frame->pts,
-                                                   (AVRational) {1000, 1},
-                                                   (AVRational) {inlink->time_base.den, inlink->time_base.num});
+        /* Record start timestamp if buffer was empty */
+        if (!wctx->audio_buffer_fill_size)
+            wctx->audio_buffer_start_ms = av_sat_add64(av_rescale_q(frame->pts,
+                                                       (AVRational) {1000, 1},
+                                                       (AVRational) {inlink->time_base.den, inlink->time_base.num}),
+                                                       frame_offset * 1000LL / WHISPER_SAMPLE_RATE);
 
-    /* Append new samples */
-    memcpy(wctx->audio_buffer + wctx->audio_buffer_fill_size, input_data, samples * sizeof(*wctx->audio_buffer));
-    wctx->audio_buffer_fill_size += samples;
+        /* Append new samples */
+        memcpy(wctx->audio_buffer + wctx->audio_buffer_fill_size, input_data, samples * sizeof(*wctx->audio_buffer));
+        wctx->audio_buffer_fill_size += samples;
 
-    /* Check VAD or buffer-full trigger */
-    if (!wctx->infer_pending) {
+        /* Check VAD or buffer-full trigger */
+        if (!wctx->infer_pending) {
+            if (wctx->ctx_vad
+                && (wctx->audio_buffer_fill_size - wctx->audio_buffer_vad_size) >=
+                av_rescale(wctx->vad_min_speech_duration + wctx->vad_min_silence_duration, WHISPER_SAMPLE_RATE, AV_TIME_BASE)) {
+                struct whisper_vad_segments *segments = whisper_vad_segments_from_samples(wctx->ctx_vad,
+                                                                                          wctx->vad_params,
+                                                                                          wctx->audio_buffer,
+                                                                                          wctx->audio_buffer_fill_size);
+                wctx->audio_buffer_vad_size = wctx->audio_buffer_fill_size;
+
+                if (!segments) {
+                    av_log(ctx, AV_LOG_ERROR, "failed to detect VAD\n");
+                } else {
+                    int n_segments = whisper_vad_segments_n_segments(segments);
+
+                    if (n_segments > 0) {
+                        const float start_ms = whisper_vad_segments_get_segment_t0(segments, 0) * 10.0;
+                        const float end_ms = whisper_vad_segments_get_segment_t1(segments, n_segments - 1) * 10.0;
+                        int end_pos = (int) (end_ms * WHISPER_SAMPLE_RATE / 1000);
+
+                        if (end_pos <= wctx->audio_buffer_fill_size -
+                            av_rescale(wctx->vad_min_silence_duration, WHISPER_SAMPLE_RATE, AV_TIME_BASE)) {
+                            av_log(ctx, AV_LOG_INFO,
+                                    "VAD detected %d segments, start: %.0f ms, end: %.0f ms (buffer: %d ms)\n",
+                                    n_segments, start_ms, end_ms, wctx->audio_buffer_fill_size / (WHISPER_SAMPLE_RATE / 1000));
+
+                            /* Snapshot every VAD speech window so the inference
+                             * thread can later snap each whisper segment to
+                             * a real speech range. */
+                            if (n_segments > wctx->infer_vad_cap) {
+                                int64_t *ns = av_realloc_array(wctx->infer_vad_starts_ms, n_segments, sizeof(*ns));
+                                int64_t *ne = av_realloc_array(wctx->infer_vad_ends_ms,   n_segments, sizeof(*ne));
+                                if (ns) wctx->infer_vad_starts_ms = ns;
+                                if (ne) wctx->infer_vad_ends_ms   = ne;
+                                if (ns && ne) wctx->infer_vad_cap = n_segments;
+                            }
+                            if (wctx->infer_vad_cap >= n_segments) {
+                                for (int v = 0; v < n_segments; v++) {
+                                    wctx->infer_vad_starts_ms[v] = (int64_t)(whisper_vad_segments_get_segment_t0(segments, v) * 10.0);
+                                    wctx->infer_vad_ends_ms[v]   = (int64_t)(whisper_vad_segments_get_segment_t1(segments, v) * 10.0);
+                                }
+                                wctx->infer_vad_n = n_segments;
+                            } else {
+                                wctx->infer_vad_n = 0;
+                            }
+
+                            submit_inference_locked(ctx, end_pos, (int64_t)start_ms);
+                        }
+                    }
+
+                    whisper_vad_free_segments(segments);
+                }
+            } else if (!wctx->ctx_vad) {
+                /* No VAD model: use a media-time soft trigger.  We submit
+                 * inference once enough audio (step_ms) has accumulated, with
+                 * a hard upper bound (max_chunk_ms / queue) handled by the
+                 * overflow path above.  This deliberately ignores wall-clock:
+                 * the lookahead pipeline decodes faster than realtime, so a
+                 * wall-clock-based trigger would produce arbitrarily-large
+                 * chunks during a "fast catchup" burst. */
+                const int64_t fill_ms = av_rescale(wctx->audio_buffer_fill_size,
+                                                   1000, WHISPER_SAMPLE_RATE);
+                const int64_t step_ms_local =
+                    wctx->step_ms > 0 ? wctx->step_ms / 1000 : 0;
+                if (step_ms_local > 0 && fill_ms >= step_ms_local) {
+                    submit_inference_locked(ctx, wctx->audio_buffer_fill_size, -1);
+                }
+            } else if (wctx->audio_buffer_fill_size >= wctx->audio_buffer_queue_size) {
+                /* Buffer-full trigger: continuous speech kept the VAD-edge
+                 * trigger above from firing.  Run VAD anyway so the inference
+                 * thread can snap whisper's per-segment timestamps; without
+                 * VAD info, every subtitle in this 30-second batch falls back
+                 * to whisper's heuristic t0/t1 which routinely drifts earlier
+                 * than the actual voice onset. */
+                int64_t fs = populate_vad_segments_locked(ctx, wctx->audio_buffer_fill_size);
+                submit_inference_locked(ctx, wctx->audio_buffer_fill_size, fs);
+            }
+        }
+
+        ff_mutex_unlock(&wctx->infer_mutex);
+
+#else /* !WHISPER_HAS_THREADS — synchronous fallback */
+
+        if (frame->nb_samples > max_samples && wctx->audio_buffer_fill_size < max_samples)
+            max_samples -= wctx->audio_buffer_fill_size;
+        samples = FFMIN(frame->nb_samples - frame_offset, max_samples);
+        if (wctx->audio_buffer_fill_size + samples > wctx->audio_buffer_queue_size) {
+            run_transcription(ctx, frame, wctx->audio_buffer_fill_size);
+        }
+
+        if (!wctx->audio_buffer_fill_size)
+            wctx->audio_buffer_start_ms = av_sat_add64(av_rescale_q(frame->pts,
+                                                       (AVRational) {1000, 1},
+                                                       (AVRational) {inlink->time_base.den, inlink->time_base.num}),
+                                                       frame_offset * 1000LL / WHISPER_SAMPLE_RATE);
+        memcpy(wctx->audio_buffer + wctx->audio_buffer_fill_size, input_data, samples * sizeof(*wctx->audio_buffer));
+        wctx->audio_buffer_fill_size += samples;
+
         if (wctx->ctx_vad
             && (wctx->audio_buffer_fill_size - wctx->audio_buffer_vad_size) >=
             av_rescale(wctx->vad_min_speech_duration + wctx->vad_min_silence_duration, WHISPER_SAMPLE_RATE, AV_TIME_BASE)) {
@@ -1296,112 +1421,22 @@ static int filter_frame(AVFilterLink *inlink, AVFrame *frame)
                         av_rescale(wctx->vad_min_silence_duration, WHISPER_SAMPLE_RATE, AV_TIME_BASE)) {
                         av_log(ctx, AV_LOG_INFO,
                                 "VAD detected %d segments, start: %.0f ms, end: %.0f ms (buffer: %d ms)\n",
-                                n_segments, start_ms, end_ms, 1000 * wctx->audio_buffer_fill_size / WHISPER_SAMPLE_RATE);
-
-                        /* Snapshot every VAD speech window so the inference
-                         * thread can later snap each whisper segment to
-                         * a real speech range. */
-                        if (n_segments > wctx->infer_vad_cap) {
-                            int64_t *ns = av_realloc_array(wctx->infer_vad_starts_ms, n_segments, sizeof(*ns));
-                            int64_t *ne = av_realloc_array(wctx->infer_vad_ends_ms,   n_segments, sizeof(*ne));
-                            if (ns) wctx->infer_vad_starts_ms = ns;
-                            if (ne) wctx->infer_vad_ends_ms   = ne;
-                            if (ns && ne) wctx->infer_vad_cap = n_segments;
-                        }
-                        if (wctx->infer_vad_cap >= n_segments) {
-                            for (int v = 0; v < n_segments; v++) {
-                                wctx->infer_vad_starts_ms[v] = (int64_t)(whisper_vad_segments_get_segment_t0(segments, v) * 10.0);
-                                wctx->infer_vad_ends_ms[v]   = (int64_t)(whisper_vad_segments_get_segment_t1(segments, v) * 10.0);
-                            }
-                            wctx->infer_vad_n = n_segments;
-                        } else {
-                            wctx->infer_vad_n = 0;
-                        }
-
-                        submit_inference_locked(ctx, end_pos, (int64_t)start_ms);
+                                n_segments, start_ms, end_ms, wctx->audio_buffer_fill_size / (WHISPER_SAMPLE_RATE / 1000));
+                        run_transcription(ctx, frame, end_pos);
                     }
                 }
 
                 whisper_vad_free_segments(segments);
             }
-        } else if (!wctx->ctx_vad) {
-            /* No VAD model: use a media-time soft trigger.  We submit
-             * inference once enough audio (step_ms) has accumulated, with
-             * a hard upper bound (max_chunk_ms / queue) handled by the
-             * overflow path above.  This deliberately ignores wall-clock:
-             * the lookahead pipeline decodes faster than realtime, so a
-             * wall-clock-based trigger would produce arbitrarily-large
-             * chunks during a "fast catchup" burst. */
-            const int64_t fill_ms = av_rescale(wctx->audio_buffer_fill_size,
-                                               1000, WHISPER_SAMPLE_RATE);
-            const int64_t step_ms_local =
-                wctx->step_ms > 0 ? wctx->step_ms / 1000 : 0;
-            if (step_ms_local > 0 && fill_ms >= step_ms_local) {
-                submit_inference_locked(ctx, wctx->audio_buffer_fill_size, -1);
-            }
-        } else if (wctx->audio_buffer_fill_size >= wctx->audio_buffer_queue_size) {
-            /* Buffer-full trigger: continuous speech kept the VAD-edge
-             * trigger above from firing.  Run VAD anyway so the inference
-             * thread can snap whisper's per-segment timestamps; without
-             * VAD info, every subtitle in this 30-second batch falls back
-             * to whisper's heuristic t0/t1 which routinely drifts earlier
-             * than the actual voice onset. */
-            int64_t fs = populate_vad_segments_locked(ctx, wctx->audio_buffer_fill_size);
-            submit_inference_locked(ctx, wctx->audio_buffer_fill_size, fs);
-        }
-    }
-
-    ff_mutex_unlock(&wctx->infer_mutex);
-
-#else /* !WHISPER_HAS_THREADS — synchronous fallback */
-
-    if (wctx->audio_buffer_fill_size + samples > wctx->audio_buffer_queue_size) {
-        run_transcription(ctx, frame, wctx->audio_buffer_fill_size);
-    }
-
-    if (!wctx->audio_buffer_fill_size)
-        wctx->audio_buffer_start_ms = av_rescale_q(frame->pts,
-                                                   (AVRational) {1000, 1},
-                                                   (AVRational) {inlink->time_base.den, inlink->time_base.num});
-    memcpy(wctx->audio_buffer + wctx->audio_buffer_fill_size, input_data, samples * sizeof(*wctx->audio_buffer));
-    wctx->audio_buffer_fill_size += samples;
-
-    if (wctx->ctx_vad
-        && (wctx->audio_buffer_fill_size - wctx->audio_buffer_vad_size) >=
-        av_rescale(wctx->vad_min_speech_duration + wctx->vad_min_silence_duration, WHISPER_SAMPLE_RATE, AV_TIME_BASE)) {
-        struct whisper_vad_segments *segments = whisper_vad_segments_from_samples(wctx->ctx_vad,
-                                                                                  wctx->vad_params,
-                                                                                  wctx->audio_buffer,
-                                                                                  wctx->audio_buffer_fill_size);
-        wctx->audio_buffer_vad_size = wctx->audio_buffer_fill_size;
-
-        if (!segments) {
-            av_log(ctx, AV_LOG_ERROR, "failed to detect VAD\n");
-        } else {
-            int n_segments = whisper_vad_segments_n_segments(segments);
-
-            if (n_segments > 0) {
-                const float start_ms = whisper_vad_segments_get_segment_t0(segments, 0) * 10.0;
-                const float end_ms = whisper_vad_segments_get_segment_t1(segments, n_segments - 1) * 10.0;
-                int end_pos = (int) (end_ms * WHISPER_SAMPLE_RATE / 1000);
-
-                if (end_pos <= wctx->audio_buffer_fill_size -
-                    av_rescale(wctx->vad_min_silence_duration, WHISPER_SAMPLE_RATE, AV_TIME_BASE)) {
-                    av_log(ctx, AV_LOG_INFO,
-                            "VAD detected %d segments, start: %.0f ms, end: %.0f ms (buffer: %d ms)\n",
-                            n_segments, start_ms, end_ms, 1000 * wctx->audio_buffer_fill_size / WHISPER_SAMPLE_RATE);
-                    run_transcription(ctx, frame, end_pos);
-                }
-            }
-
-            whisper_vad_free_segments(segments);
-        }
-    } else if (wctx->audio_buffer_fill_size >= wctx->audio_buffer_queue_size)
-        run_transcription(ctx, frame, wctx->audio_buffer_fill_size);
-
+        } else if (wctx->audio_buffer_fill_size >= wctx->audio_buffer_queue_size)
+            run_transcription(ctx, frame, wctx->audio_buffer_fill_size);
 #endif /* WHISPER_HAS_THREADS */
 
-    wctx->next_pts = frame->pts + av_rescale_q(samples, (AVRational) {
+        input_data   += samples;
+        frame_offset += samples;
+    } while (frame_offset < frame->nb_samples);
+
+    wctx->next_pts = frame->pts + av_rescale_q(frame->nb_samples, (AVRational) {
                                                1, inlink->sample_rate}
                                                , inlink->time_base);
     return ff_filter_frame(outlink, frame);

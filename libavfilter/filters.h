@@ -548,7 +548,7 @@ int ff_inlink_check_available_frame(AVFilterLink *link);
 
 /***
   * Get the number of samples available on the link.
-  * @return the number of samples available on the link.
+  * @return the number of samples available on the link, at most INT_MAX.
   */
 int ff_inlink_queued_samples(AVFilterLink *link);
 
@@ -813,6 +813,19 @@ int ff_filter_get_nb_threads(AVFilterContext *ctx) av_pure;
 static inline int ff_slice_pos(int total, int jobnr, int nb_jobs)
 {
     return (int)((int64_t)total * jobnr / nb_jobs);
+}
+
+/**
+ * Like ff_slice_pos(), but split the work into groups of 1<<log2_group_size
+ * elements. Each group belongs to one job, including a partial final group.
+ */
+static inline int ff_slice_pos_grouped(int total, int jobnr, int nb_jobs,
+                                       int log2_group_size)
+{
+    if (jobnr == nb_jobs)
+        return total;
+    return ff_slice_pos(AV_CEIL_RSHIFT((int64_t)total, log2_group_size),
+                        jobnr, nb_jobs) << log2_group_size;
 }
 
 /**

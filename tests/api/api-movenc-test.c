@@ -21,6 +21,7 @@
 #include "config.h"
 
 #include "libavutil/adler32.h"
+#include "libavutil/channel_layout.h"
 #include "libavutil/file.h"
 #include "libavutil/intreadwrite.h"
 #include "libavutil/mathematics.h"
@@ -29,6 +30,8 @@
 
 #include "libavcodec/avcodec.h"
 #include "libavformat/avformat.h"
+
+#include <stdio.h>
 
 #if HAVE_UNISTD_H
 #include <unistd.h>
@@ -141,6 +144,138 @@ static int io_write_data_type(void *opaque, const uint8_t *buf, int size,
     return io_write(opaque, buf, size);
 }
 
+static void check_func(int value, int line, const char *msg, ...);
+#define check(value, ...) check_func(value, __LINE__, __VA_ARGS__)
+
+static int write_subtitle_fragment_packet(AVFormatContext *s, int stream_index,
+                                          int64_t pts, int duration)
+{
+    AVPacket *packet = av_packet_alloc();
+    int ret;
+
+    if (!packet)
+        return AVERROR(ENOMEM);
+    ret = av_new_packet(packet, stream_index ? 9600 : 3);
+    if (ret >= 0) {
+        memset(packet->data, 0, packet->size);
+        if (!stream_index) {
+            packet->data[1] = 1;
+            packet->data[2] = pts ? 'B' : 'A';
+        }
+        packet->stream_index = stream_index;
+        packet->pts = packet->dts = pts;
+        packet->duration = duration;
+        packet->flags = AV_PKT_FLAG_KEY;
+        ret = av_write_frame(s, packet);
+    }
+    av_packet_free(&packet);
+    return ret;
+}
+
+static void test_subtitle_fragment(const char *path, int explicit_flush)
+{
+    static const uint8_t tx3g[] = {
+        0x00, 0x00, 0x00, 0x00, 0x01, 0xff, 0x00, 0x00,
+        0x00, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
+        0x00, 0x10, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00,
+        0x00, 0x12, 0x66, 0x74, 0x61, 0x62, 0x00, 0x01,
+        0x00, 0x01, 0x05, 0x41, 0x72, 0x69, 0x61, 0x6c,
+    };
+    AVFormatContext *output = NULL, *input = NULL;
+    AVStream *subtitle, *audio;
+    AVDictionary *options = NULL;
+    AVPacket *packet = NULL;
+    int ret, subtitle_index, found_b = 0;
+
+    ret = avformat_alloc_output_context2(&output, NULL, "mp4", path);
+    if (ret < 0 || !output)
+        goto fail;
+    subtitle = avformat_new_stream(output, NULL);
+    audio = avformat_new_stream(output, NULL);
+    if (!subtitle || !audio)
+        goto fail;
+    subtitle_index = subtitle->index;
+
+    subtitle->codecpar->codec_type = AVMEDIA_TYPE_SUBTITLE;
+    subtitle->codecpar->codec_id = AV_CODEC_ID_MOV_TEXT;
+    subtitle->time_base = (AVRational){ 1, 1000000 };
+    subtitle->codecpar->extradata = av_mallocz(sizeof(tx3g) + AV_INPUT_BUFFER_PADDING_SIZE);
+    if (!subtitle->codecpar->extradata)
+        goto fail;
+    memcpy(subtitle->codecpar->extradata, tx3g, sizeof(tx3g));
+    subtitle->codecpar->extradata_size = sizeof(tx3g);
+
+    audio->codecpar->codec_type = AVMEDIA_TYPE_AUDIO;
+    audio->codecpar->codec_id = AV_CODEC_ID_PCM_S16LE;
+    audio->codecpar->sample_rate = 48000;
+    audio->codecpar->ch_layout = (AVChannelLayout)AV_CHANNEL_LAYOUT_MONO;
+    audio->time_base = (AVRational){ 1, 48000 };
+
+    if (av_dict_set(&options, "movflags", "empty_moov+default_base_moof", 0) < 0 ||
+        av_dict_set(&options, "frag_duration", "5000000", 0) < 0 ||
+        avio_open(&output->pb, path, AVIO_FLAG_WRITE) < 0 ||
+        avformat_write_header(output, &options) < 0)
+        goto fail;
+    av_dict_free(&options);
+
+    ret = write_subtitle_fragment_packet(output, subtitle_index, 0, 4000000);
+    if (ret < 0)
+        goto fail;
+    for (int i = 0; i < 90; i++) {
+        if (explicit_flush && i == 50 && av_write_frame(output, NULL) < 0)
+            goto fail;
+        if (i == 60 &&
+            (ret = write_subtitle_fragment_packet(output, subtitle_index,
+                                                  6000000, 1000000)) < 0)
+            goto fail;
+        if ((ret = write_subtitle_fragment_packet(output, audio->index,
+                                                  i * 4800, 4800)) < 0)
+            goto fail;
+    }
+    if (av_write_trailer(output) < 0)
+        goto fail;
+    if (avio_closep(&output->pb) < 0)
+        goto fail;
+    avformat_free_context(output);
+    output = NULL;
+
+    if (avformat_open_input(&input, path, NULL, NULL) < 0)
+        goto fail;
+    packet = av_packet_alloc();
+    if (!packet)
+        goto fail;
+    while ((ret = av_read_frame(input, packet)) >= 0) {
+        if (packet->stream_index == subtitle_index &&
+            packet->size >= 3 && packet->data[2] == 'B') {
+            check(packet->pts == 6000000 && packet->dts == 6000000 &&
+                  packet->duration == 1000000,
+                  "Fragmented subtitle B has unexpected timestamps: "
+                  "pts=%"PRId64" dts=%"PRId64" duration=%"PRId64,
+                  packet->pts, packet->dts, packet->duration);
+            found_b++;
+        }
+        av_packet_unref(packet);
+    }
+    check(ret == AVERROR_EOF, "Failed to read fragmented subtitle file");
+    check(found_b == 1, "Expected one subtitle B packet, found %d", found_b);
+
+end:
+    av_packet_free(&packet);
+    avformat_close_input(&input);
+    if (output) {
+        avio_closep(&output->pb);
+        avformat_free_context(output);
+    }
+    av_dict_free(&options);
+    remove(path);
+    return;
+
+fail:
+    check(0, "Failed to create or read fragmented subtitle test file");
+    goto end;
+}
+
 static void init_out(const char *name)
 {
     char buf[100];
@@ -180,7 +315,6 @@ static void check_func(int value, int line, const char *msg, ...)
         va_end(ap);
     }
 }
-#define check(value, ...) check_func(value, __LINE__, __VA_ARGS__)
 
 static void init_fps(int bf, int audio_preroll, int fps, int id3)
 {
@@ -413,6 +547,55 @@ static void test_global_sidx(const char *movflags)
     avformat_close_input(&ic);
 }
 
+/* Trim a packet under a second AAC description, with and without a switch. */
+static void test_aac_stsd(int change)
+{
+    AVFormatContext *ic = NULL;
+    uint8_t *config;
+    const uint8_t *trim;
+
+    av_dict_set(&opts, "use_editlist", "0", 0);
+    init(0, 0);
+    if (av_new_packet(pkt, 6) < 0)
+        exit(1);
+    memcpy(pkt->data, "\x21\x10\x04\x60\x8c\x1c", 6);
+    pkt->stream_index = audio_st->index;
+    pkt->pts = pkt->dts = 0;
+    if (change) {
+        uint8_t *sd;
+
+        pkt->duration = 1024;
+        check(av_write_frame(ctx, pkt) >= 0, "Failed to write initial AAC packet");
+        pkt->pts = pkt->dts = 1024;
+        sd = av_packet_new_side_data(pkt, AV_PKT_DATA_SKIP_SAMPLES, 10);
+        if (!sd)
+            exit(1);
+        AV_WL32(sd + 4, 524);
+    }
+    config = av_packet_new_side_data(pkt, AV_PKT_DATA_NEW_EXTRADATA, 2);
+    if (!config)
+        exit(1);
+    AV_WB16(config, change ? 0x1390 : 0x1190); // 22050 or 48000 Hz
+    pkt->duration = change ? 2048 : 441;
+    check(av_write_frame(ctx, pkt) >= 0, "Failed to write AAC packet");
+    av_packet_unref(pkt);
+    finish();
+
+    if (avformat_open_input(&ic, out_path, NULL, NULL) < 0 || av_read_frame(ic, pkt) < 0)
+        exit(1);
+    if (change) {
+        av_packet_unref(pkt);
+        if (av_read_frame(ic, pkt) < 0)
+            exit(1);
+    }
+    trim = av_packet_get_side_data(pkt, AV_PKT_DATA_SKIP_SAMPLES, NULL);
+    printf("rate=%d duration=%"PRId64" discard=%u\n",
+           ic->streams[pkt->stream_index]->codecpar->sample_rate, pkt->duration,
+           trim ? AV_RL32(trim + 4) : 0);
+    av_packet_unref(pkt);
+    avformat_close_input(&ic);
+}
+
 typedef struct DirectInput {
     const uint8_t *data;
     size_t size, pos, split;
@@ -545,9 +728,11 @@ static void test_failed_staged_moof(void)
 
 static void help(void)
 {
-    printf("movenc-test [-w] [-s file] [-r file]\n"
+    printf("movenc-test [-w] [-s file] [-r file] [-a file] [-t file]\n"
            "-w          write output into files\n"
+           "-a file     check audio trim across sample descriptions\n"
            "-s file     check global_sidx output written to file\n"
+           "-t file     check fragmented subtitle timestamps\n"
            "-r file     decode a MOV through direct nonseekable I/O\n");
 }
 
@@ -556,15 +741,25 @@ int main(int argc, char **argv)
     int c;
     uint8_t header[HASH_SIZE];
     uint8_t content[HASH_SIZE];
+    int aac_stsd = 0;
+    int subtitle_fragment = 0;
     int empty_moov_pos;
     int prev_pos;
 
     for (;;) {
-        c = getopt(argc, argv, "ws:r:h");
+        c = getopt(argc, argv, "ws:r:a:t:h");
         if (c == -1)
             break;
         switch (c) {
+        case 'a':
+            aac_stsd = 1;
+            out_path = optarg;
+            break;
         case 's':
+            out_path = optarg;
+            break;
+        case 't':
+            subtitle_fragment = 1;
             out_path = optarg;
             break;
         case 'r':
@@ -588,6 +783,16 @@ int main(int argc, char **argv)
         return 1;
     }
 
+    if (aac_stsd) {
+        test_aac_stsd(0);
+        test_aac_stsd(1);
+        goto end;
+    }
+    if (subtitle_fragment) {
+        test_subtitle_fragment(out_path, 0);
+        test_subtitle_fragment(out_path, 1);
+        goto end;
+    }
     if (out_path) {
         test_global_sidx("frag_keyframe+empty_moov+global_sidx");
         test_global_sidx("frag_keyframe+delay_moov+global_sidx");
