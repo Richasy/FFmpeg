@@ -103,6 +103,7 @@ typedef struct WhisperContext {
 
 #if WHISPER_HAS_THREADS
     float *infer_buffer;
+    int infer_buffer_cap;
     int infer_buffer_size;
     int64_t infer_buffer_start_ms;
 
@@ -741,21 +742,22 @@ static int64_t populate_vad_segments_locked(AVFilterContext *ctx, int n_samples)
     return first_start;
 }
 
-static void submit_inference_locked(AVFilterContext *ctx, int samples, int64_t vad_speech_start_ms)
+static int submit_inference_locked(AVFilterContext *ctx, int samples, int64_t vad_speech_start_ms)
 {
     WhisperContext *wctx = ctx->priv;
 
     if (samples <= 0 || samples > wctx->audio_buffer_fill_size)
-        return;
+        return 0;
 
-    /* Ensure infer_buffer is large enough */
-    if (samples > wctx->infer_buffer_size) {
+    /* Reuse the pre-allocated queue-sized buffer unless a larger batch is submitted. */
+    if (samples > wctx->infer_buffer_cap) {
         float *new_buf = av_realloc_array(wctx->infer_buffer, samples, sizeof(*wctx->infer_buffer));
         if (!new_buf) {
             av_log(ctx, AV_LOG_ERROR, "Failed to allocate infer_buffer\n");
-            return;
+            return AVERROR(ENOMEM);
         }
         wctx->infer_buffer = new_buf;
+        wctx->infer_buffer_cap = samples;
     }
 
     memcpy(wctx->infer_buffer, wctx->audio_buffer, samples * sizeof(*wctx->audio_buffer));
@@ -777,6 +779,7 @@ static void submit_inference_locked(AVFilterContext *ctx, int samples, int64_t v
     wctx->infer_pending = 1;
     wctx->infer_done = 0;
     ff_cond_signal(&wctx->infer_cond);
+    return 0;
 }
 #endif
 
@@ -1035,7 +1038,8 @@ static int init(AVFilterContext *ctx)
     wctx->infer_buffer = av_malloc_array(wctx->audio_buffer_queue_size, sizeof(*wctx->infer_buffer));
     if (!wctx->infer_buffer)
         return AVERROR(ENOMEM);
-    wctx->infer_buffer_size = wctx->audio_buffer_queue_size;
+    wctx->infer_buffer_cap = wctx->audio_buffer_queue_size;
+    wctx->infer_buffer_size = 0;
 
     ff_mutex_init(&wctx->infer_mutex, NULL);
     ff_cond_init(&wctx->infer_cond, NULL);
@@ -1272,9 +1276,10 @@ static int filter_frame(AVFilterLink *inlink, AVFrame *frame)
 
         /* If buffer would overflow, try to submit or wait for in-flight inference */
         if (wctx->audio_buffer_fill_size + samples > wctx->audio_buffer_queue_size) {
+            int ret;
             if (!wctx->infer_pending) {
                 int64_t fs = populate_vad_segments_locked(ctx, wctx->audio_buffer_fill_size);
-                submit_inference_locked(ctx, wctx->audio_buffer_fill_size, fs);
+                ret = submit_inference_locked(ctx, wctx->audio_buffer_fill_size, fs);
             } else {
                 /* Inference still running — wait for it to complete, then submit
                  * current buffer.  Blocking here is fine: the caller is either in
@@ -1284,7 +1289,12 @@ static int filter_frame(AVFilterLink *inlink, AVFrame *frame)
                     ff_cond_wait(&wctx->infer_cond, &wctx->infer_mutex);
                 collect_result_locked(wctx, frame);
                 int64_t fs = populate_vad_segments_locked(ctx, wctx->audio_buffer_fill_size);
-                submit_inference_locked(ctx, wctx->audio_buffer_fill_size, fs);
+                ret = submit_inference_locked(ctx, wctx->audio_buffer_fill_size, fs);
+            }
+            if (ret < 0) {
+                ff_mutex_unlock(&wctx->infer_mutex);
+                av_frame_free(&frame);
+                return ret;
             }
         }
 
